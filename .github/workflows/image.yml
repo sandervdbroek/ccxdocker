@@ -42,25 +42,29 @@ jobs:
           ' > suite.log 2>&1 || { tail -60 suite.log; exit 1; }
           tail -12 suite.log
 
-      - name: Save the image
+      - name: Save the image for Docker and for Apptainer/Singularity
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq singularity-container > /dev/null
           mkdir dist
-          docker save ccx-mumps:amd64 | gzip > dist/ccx-mumps-amd64.tar.gz
+          docker save ccx-mumps:amd64 -o image.tar
+          singularity build dist/ccx-mumps-amd64.sif docker-archive:image.tar
+          gzip -c image.tar > dist/ccx-mumps-amd64.tar.gz
           # CalculiX is GPL: publish the matching source next to the binary.
           docker run --rm ccx-build git -C /src archive --format=tar.gz --prefix=calculix/ HEAD \
             > dist/calculix-source.tar.gz
           ls -lh dist
 
-      - name: Run the saved image with Singularity
+      - name: Run the saved images
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq singularity-container > /dev/null
-          singularity build ccx-mumps.sif docker-archive:dist/ccx-mumps-amd64.tar.gz
           mkdir job && cp examples/cantilever.inp job && cd job
           export OMP_NUM_THREADS=2
-          singularity exec --bind "$PWD" ../ccx-mumps.sif ccx-job run cantilever
+          singularity exec --bind "$PWD" ../dist/ccx-mumps-amd64.sif ccx-job run cantilever
           grep -E -- '-2\.98[0-9]+E\+00$' cantilever.dat
-          singularity exec ../ccx-mumps.sif abq2ccx --version
+          singularity exec ../dist/ccx-mumps-amd64.sif abq2ccx --version
+          docker rmi ccx-mumps:amd64 > /dev/null
+          docker load -i ../dist/ccx-mumps-amd64.tar.gz
+          ../ccx-submit -i ccx-mumps:amd64 --no-email --wait cantilever.inp
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -68,4 +72,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes \
-          "\`ccx-mumps-amd64.tar.gz\` is the image for x86_64 Linux; the README explains how to run it on a cluster. \`calculix-source.tar.gz\` is the CalculiX source it was built from."
+          "Images for x86_64 Linux: \`ccx-mumps-amd64.sif\` for Apptainer or Singularity, \`ccx-mumps-amd64.tar.gz\` for Docker. The README explains how to run them on a cluster. \`calculix-source.tar.gz\` is the CalculiX source it was built from."

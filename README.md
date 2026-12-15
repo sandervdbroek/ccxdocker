@@ -138,19 +138,21 @@ Give the job name without `.inp`. `OMP_NUM_THREADS` sets the number of CPU threa
 
 ## 7. Run on a Linux cluster
 
-Each [release](https://github.com/sandervdbroek/ccxdocker/releases) has a ready-made
-image for x86_64 Linux. Download it on the cluster; no login is needed:
-
-```bash
-wget https://github.com/sandervdbroek/ccxdocker/releases/latest/download/ccx-mumps-amd64.tar.gz
-```
+Each [release](https://github.com/sandervdbroek/ccxdocker/releases) has ready-made
+images for x86_64 Linux. Downloading them needs no login.
 
 ### With Apptainer or Singularity (most clusters)
 
-Convert the image once. With Singularity, type `singularity` instead of `apptainer`.
+Download the image once, on the cluster:
 
 ```bash
-apptainer build ccx-mumps.sif docker-archive:ccx-mumps-amd64.tar.gz
+wget -O ~/ccx-mumps.sif https://github.com/sandervdbroek/ccxdocker/releases/latest/download/ccx-mumps-amd64.sif
+```
+
+Check it. With Singularity, type `singularity` instead of `apptainer`, here and below.
+
+```bash
+apptainer exec ~/ccx-mumps.sif abq2ccx --version
 ```
 
 Then submit jobs through the cluster's scheduler. For Slurm, save this as
@@ -183,6 +185,10 @@ export SMTP_CONFIG=$HOME/.config/ccx-submit/smtp.env
 ```
 
 ### With Docker
+
+```bash
+wget https://github.com/sandervdbroek/ccxdocker/releases/latest/download/ccx-mumps-amd64.tar.gz
+```
 
 ```bash
 docker load -i ccx-mumps-amd64.tar.gz
