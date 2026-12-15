@@ -186,6 +186,9 @@ export SMTP_CONFIG=$HOME/.config/ccx-submit/smtp.env
 
 ### With Docker
 
+Your user needs permission to run `docker`. Load the image on every node that
+will run jobs, because Docker stores images per machine:
+
 ```bash
 wget https://github.com/sandervdbroek/ccxdocker/releases/latest/download/ccx-mumps-amd64.tar.gz
 ```
@@ -195,8 +198,49 @@ docker load -i ccx-mumps-amd64.tar.gz
 ```
 
 ```bash
-./ccx-submit -i ccx-mumps:amd64 -n 16 bracket.inp
+docker tag ccx-mumps:amd64 ccx-mumps
 ```
+
+Get the submit script and run the example:
+
+```bash
+git clone https://github.com/sandervdbroek/ccxdocker.git ~/ccxdocker
+```
+
+```bash
+~/ccxdocker/ccx-submit --no-email --wait ~/ccxdocker/examples/cantilever.inp
+```
+
+Set up email as in section 3, then submit jobs as in section 2. On a shared
+machine, always set the threads and memory: by default a job uses every CPU and
+has no memory limit.
+
+```bash
+~/ccxdocker/ccx-submit -n 16 -m 60g ~/models/bracket.inp
+```
+
+If the cluster uses Slurm, save this as `bracket.sh` in the deck's folder and run
+`sbatch bracket.sh`. Without `--wait`, Slurm would end the job as soon as it starts.
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=bracket
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=12:00:00
+
+~/ccxdocker/ccx-submit --wait -n "$SLURM_CPUS_PER_TASK" -m 60g bracket.inp
+```
+
+- **Limits.** Slurm's CPU and memory limits usually do not apply to Docker
+  containers. Keep `-n` and `-m` within what the job requests.
+- **Cancelling.** After `scancel`, or when the time limit is reached, the container
+  may keep running. Find it with `docker ps --filter label=ccx-submit` and stop it
+  with `docker stop <name>`.
+- **Network drives.** If Docker cannot open the deck's folder, it may not be allowed
+  to read your home folder over the network. Run from a local scratch disk instead.
 
 ### Make a new release
 
