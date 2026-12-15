@@ -239,6 +239,15 @@ If the cluster uses Slurm, save this as `bracket.sh` in the deck's folder and ru
 - **Cancelling.** After `scancel`, or when the time limit is reached, the container
   may keep running. Find it with `docker ps --filter label=ccx-submit` and stop it
   with `docker stop <name>`.
+- **Rootless Docker.** `ccx-submit` detects it. Three things are different:
+  - Docker, and any running job, stops when you log out, unless you run
+    `loginctl enable-linger` once. Some clusters only let an administrator do this.
+  - The memory limit `-m` does not work on every system. `ccx-submit` warns you if
+    it has no effect.
+  - In the `docker run` commands of sections 4 and 5, use `--user 0:0` instead of
+    `--user "$(id -u):$(id -g)"`.
+- **Shared folders.** Run jobs from a folder you own. Docker cannot write to a folder
+  that you can only use as a member of a group.
 - **Network drives.** If Docker cannot open the deck's folder, it may not be allowed
   to read your home folder over the network. Run from a local scratch disk instead.
 

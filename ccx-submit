@@ -58,9 +58,15 @@ docker info >/dev/null 2>&1 || die "Docker is not running"
 docker image inspect "$image" >/dev/null 2>&1 ||
   die "image '$image' not found; build it with: docker build -t $image ."
 
-# Options shared by every container started below. Running as the current user
-# makes the result files belong to you.
-common=(--rm --user "$(id -u):$(id -g)" --env "HOST_NAME=$(hostname)")
+# Run as you, so that the job can write to your folder and the results are yours.
+# In rootless Docker you are user 0 inside the container.
+rootless=no user=$(id -u):$(id -g)
+case $(docker info --format '{{.SecurityOptions}}' 2>/dev/null) in
+  *name=rootless*) rootless=yes user=0:0 ;;
+esac
+
+# Options shared by every container started below.
+common=(--rm --user "$user" --env "HOST_NAME=$(hostname)")
 [ ${#user_env[@]} -eq 0 ] || common+=("${user_env[@]}")
 
 # Use local time in the log and the email (the container has no time zones).
@@ -97,6 +103,11 @@ common+=(--mount "type=bind,\"source=$folder\",target=/work" --workdir /work)
 # Catch mistakes now, not after the job has gone to the background.
 status=0
 docker run "${common[@]}" "$image" ccx-job check "$job" || status=$?
+if [ $status -eq 2 ] && [ ! -O "$folder" ]; then
+  die "job not started. You do not own $folder.
+If you can only write there as a member of a group: Docker does not pass that on
+to the job. Copy the deck to a folder of your own."
+fi
 [ $status -ne 2 ] || die "job not started"
 [ $status -eq 0 ] || die "job not started: Docker cannot use $folder.
 Colima and Docker Desktop only share some folders with containers, by default
@@ -111,7 +122,11 @@ fi
 options=(--name "$name" --label ccx-submit --stop-timeout 60 --env "HOST_DIR=$folder")
 [ -z "$threads" ] || options+=(--env "OMP_NUM_THREADS=$threads")
 # Equal memory and swap limits: fail clearly instead of swapping for days.
-[ -z "$memory" ] || options+=(--memory "$memory" --memory-swap "$memory")
+if [ -n "$memory" ]; then
+  options+=(--memory "$memory" --memory-swap "$memory")
+  [ "$(docker info --format '{{.MemoryLimit}}' 2>/dev/null)" != false ] ||
+    echo "ccx-submit: warning: Docker cannot limit memory on this machine; -m has no effect" >&2
+fi
 
 if [ "$wait" = yes ]; then
   if [ -t 0 ] && [ -t 1 ]; then options+=(--interactive --tty); fi
@@ -125,3 +140,10 @@ Started $job
   stop:    docker stop $name
   list:    docker ps --filter label=ccx-submit
 EOF
+
+# Rootless Docker belongs to your login. Without "linger" it ends when you log out.
+if [ $rootless = yes ] &&
+   [ "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)" = no ]; then
+  echo "ccx-submit: warning: this job stops when you log out, because Docker is rootless here.
+To keep jobs running, do this once: loginctl enable-linger" >&2
+fi
