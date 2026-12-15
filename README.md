@@ -206,3 +206,9 @@ publishes it as a release:
 ```bash
 git tag v1.1 && git push origin v1.1
 ```
+
+## License
+
+The files in this repository are under the [MIT license](LICENSE). The software in
+the image keeps its own licenses: CalculiX is GPL-2.0, MUMPS is CeCILL-C and
+abq2ccx is MIT. Each release includes the CalculiX source it was built from.
