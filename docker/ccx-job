@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Run one CalculiX job inside the container and email the result.
+
+Normally started by ccx-submit on the host:
+
+    ccx-job check JOB     validate the deck and the email settings, run nothing
+    ccx-job run JOB       run JOB.inp, write JOB.ccx.log, send an email at the end
+    ccx-job test-email    send a test message
+
+The job folder is the current directory (/work). Email is enabled when
+SMTP_CONFIG points to a settings file (see smtp.env.example).
+"""
+
+import collections
+import datetime
+import email.message
+import email.utils
+import os
+import re
+import resource
+import signal
+import smtplib
+import ssl
+import subprocess
+import sys
+import time
+
+# Wait this long before each delivery attempt, so that a short network outage
+# at the end of a long run does not lose the message.
+RETRY_DELAYS = (0, 30, 60, 120, 300)
+
+# Solvers CalculiX knows by name but that are not compiled into this image.
+MISSING_SOLVERS = {"SPOOLES", "PARDISO", "PASTIX", "ACCELERATE", "TAUCS", "SGI"}
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------- email
+
+def load_config():
+    """Return the SMTP settings, or None when email is turned off."""
+    path = os.environ.get("SMTP_CONFIG")
+    if not path:
+        return None
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                key, separator, value = line.partition("=")
+                if not separator:
+                    raise ConfigError(f"SMTP settings, line {number}: expected KEY=VALUE")
+                value = value.strip()
+                if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                values[key.strip()] = value
+    except OSError as error:
+        raise ConfigError(f"cannot read the SMTP settings: {error.strerror}")
+
+    config = {
+        "host": values.get("SMTP_HOST", ""),
+        "security": values.get("SMTP_SECURITY", "starttls").lower(),
+        "user": values.get("SMTP_USER", ""),
+        "password": values.get("SMTP_PASSWORD", ""),
+        "to": os.environ.get("MAIL_TO") or values.get("MAIL_TO", ""),
+    }
+    config["from"] = values.get("MAIL_FROM") or config["user"]
+
+    if config["security"] not in ("starttls", "ssl", "none"):
+        raise ConfigError("SMTP_SECURITY must be starttls, ssl or none")
+    default_port = {"starttls": "587", "ssl": "465", "none": "25"}[config["security"]]
+    try:
+        config["port"] = int(values.get("SMTP_PORT") or default_port)
+    except ValueError:
+        raise ConfigError("SMTP_PORT must be a number")
+    for key, name in (("host", "SMTP_HOST"), ("from", "MAIL_FROM"), ("to", "MAIL_TO")):
+        if not config[key]:
+            raise ConfigError(f"{name} is not set in the SMTP settings")
+    if config["user"] and not config["password"]:
+        raise ConfigError("SMTP_USER is set but SMTP_PASSWORD is empty")
+    return config
+
+
+def send_once(config, subject, body):
+    message = email.message.EmailMessage()
+    message["Subject"] = subject
+    message["From"] = config["from"]
+    message["To"] = config["to"]
+    message["Date"] = email.utils.localtime()
+    sender = email.utils.parseaddr(config["from"])[1]
+    message["Message-ID"] = email.utils.make_msgid(domain=sender.rpartition("@")[2] or None)
+    message.set_content(body)
+
+    context = ssl.create_default_context()
+    if config["security"] == "ssl":
+        server = smtplib.SMTP_SSL(config["host"], config["port"], timeout=30, context=context)
+    else:
+        server = smtplib.SMTP(config["host"], config["port"], timeout=30)
+    with server:
+        if config["security"] == "starttls":
+            server.starttls(context=context)
+        if config["user"]:
+            server.login(config["user"], config["password"])
+        refused = server.send_message(message)
+    if refused:
+        raise smtplib.SMTPRecipientsRefused(refused)
+
+
+def is_permanent(error):
+    """True for failures that a retry cannot fix, such as a wrong password."""
+    if isinstance(error, smtplib.SMTPResponseException):
+        return error.smtp_code >= 500
+    return isinstance(error, (smtplib.SMTPRecipientsRefused, smtplib.SMTPNotSupportedError,
+                              ssl.SSLCertVerificationError, ValueError))
+
+
+def send(config, subject, body, delays, report):
+    """Try to deliver the message. Never raises; returns True on success."""
+    for attempt, delay in enumerate(delays, 1):
+        time.sleep(delay)
+        try:
+            send_once(config, subject, body)
+            report(f"email sent to {config['to']}")
+            return True
+        except Exception as error:
+            report(f"email attempt {attempt} of {len(delays)} failed: "
+                   f"{type(error).__name__}: {error}")
+            if is_permanent(error):
+                break
+    report("email NOT sent")
+    return False
+
+
+# ------------------------------------------------------------------------ job
+
+def check_deck(job):
+    deck = job + ".inp"
+    if not os.path.isfile(deck):
+        raise ConfigError(f"{deck} is not visible inside the container")
+    if not os.access(".", os.W_OK):
+        raise ConfigError("the job folder is not writable from inside the container")
+    with open(deck, encoding="utf-8", errors="replace") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.startswith("*") or line.startswith("**"):
+                continue
+            match = re.search(r"SOLVER=(\w+)", line.upper().replace(" ", ""))
+            if match and match.group(1) in MISSING_SOLVERS:
+                raise ConfigError(
+                    f"{deck}, line {number}: SOLVER={match.group(1)} is not in this image.\n"
+                    "Remove the SOLVER parameter or use SOLVER=MUMPS.")
+
+
+def oom_kills():
+    """Number of processes in this container killed for lack of memory."""
+    try:
+        with open("/sys/fs/cgroup/memory.events") as handle:
+            return int(dict(line.split() for line in handle)["oom_kill"])
+    except (OSError, KeyError, ValueError):
+        return 0
+
+
+def size(number):
+    for unit in ("B", "KB", "MB", "GB"):
+        if number < 1024:
+            return f"{number:.0f} {unit}" if unit == "B" else f"{number:.1f} {unit}"
+        number /= 1024
+    return f"{number:.1f} TB"
+
+
+def result_files(job, since):
+    """Files of this job written since the start, largest first."""
+    found = []
+    for entry in os.scandir("."):
+        if entry.name.startswith(job + ".") and entry.is_file():
+            info = entry.stat()
+            if info.st_mtime >= since - 2 and not entry.name.endswith(".inp"):
+                found.append((info.st_size, entry.name))
+    return [f"  {name}  ({size(length)})" for length, name in sorted(found, reverse=True)]
+
+
+def run(job):
+    config = load_config()
+    check_deck(job)
+
+    threads = os.environ.get("OMP_NUM_THREADS") or str(len(os.sched_getaffinity(0)))
+    environment = dict(os.environ, OMP_NUM_THREADS=threads)
+    environment.pop("SMTP_CONFIG", None)
+
+    # Not JOB.log: abq2ccx keeps its conversion report there.
+    log = open(job + ".ccx.log", "w", encoding="utf-8")
+
+    def emit(text):
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        log.write(text)
+        log.flush()
+
+    def report(text):
+        emit(f"ccx-job: {text}\n")
+
+    tail = collections.deque(maxlen=30)
+    errors, warnings, follow, completed = [], 0, 0, False
+    stopped = False
+    started = datetime.datetime.now().astimezone()
+    report(f"{job} started {started:%Y-%m-%d %H:%M:%S %z} with {threads} thread(s)")
+
+    # stdbuf: line-buffered output, so the log is complete if ccx crashes.
+    process = subprocess.Popen(["stdbuf", "-oL", "ccx", job], env=environment,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+        process.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    for line in process.stdout:
+        emit(line)
+        if line.strip():
+            tail.append(line.rstrip())
+        if "*ERROR" in line:
+            follow = 3
+        if "*WARNING" in line:
+            warnings += 1
+        if follow and line.strip() and len(errors) < 30:
+            errors.append(line.rstrip())
+            follow -= 1
+        if "Job finished" in line:
+            completed = True
+    code = process.wait()
+    # ccx is gone: from here on, Ctrl-C or "docker stop" ends this script too.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if code < 0:
+        code = 128 - code  # killed by a signal: same number as a shell reports
+
+    elapsed = datetime.timedelta(
+        seconds=round((datetime.datetime.now().astimezone() - started).total_seconds()))
+    if stopped:
+        status = "STOPPED"
+    elif code == 0 and completed:
+        status = "finished"
+    elif oom_kills():
+        status = "FAILED (out of memory)"
+    elif code == 137:  # SIGKILL from outside, e.g. a cluster's memory limit
+        status = "FAILED (killed, probably out of memory)"
+    else:
+        status = f"FAILED (exit code {code})"
+        code = code or 1
+    report(f"{job} {status} after {elapsed}")
+
+    if config:
+        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
+        body = [
+            f"Job:          {job}",
+            f"Result:       {status}",
+            f"Folder:       {os.environ.get('HOST_DIR', os.getcwd())}",
+            f"Machine:      {os.environ.get('HOST_NAME', os.uname().nodename)}",
+            f"Started:      {started:%Y-%m-%d %H:%M:%S %z}",
+            f"Elapsed:      {elapsed}",
+            f"Threads:      {threads}",
+            f"Peak memory:  {size(peak)}",
+            f"Warnings:     {warnings}",
+        ]
+        if errors:
+            body += ["", "Errors:", *errors]
+        body += ["", "Output files:", *(result_files(job, started.timestamp()) or ["  none"])]
+        body += ["", f"Last lines of {job}.ccx.log:", *tail, ""]
+        # After "docker stop" there is little time left, so try only once.
+        send(config, f"[ccx] {job} {status}, {elapsed}", "\n".join(body),
+             (0,) if stopped else RETRY_DELAYS, report)
+    log.close()
+    return code
+
+
+def main():
+    arguments = sys.argv[1:]
+    try:
+        if len(arguments) == 2 and arguments[0] == "check":
+            load_config()
+            check_deck(arguments[1])
+            return 0
+        if len(arguments) == 2 and arguments[0] == "run":
+            return run(arguments[1])
+        if arguments == ["test-email"]:
+            config = load_config()
+            if not config:
+                raise ConfigError("no SMTP settings file was given")
+            machine = os.environ.get("HOST_NAME", os.uname().nodename)
+            sent = send(config, "[ccx] test message",
+                        f"Email from ccx-submit on {machine} works.\n", (0,), print)
+            return 0 if sent else 1
+    except ConfigError as error:
+        print(f"ccx-job: {error}", file=sys.stderr)
+        return 2
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

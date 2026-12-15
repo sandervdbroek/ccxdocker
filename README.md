@@ -1,0 +1,202 @@
+# CalculiX with MUMPS in Docker
+
+A Docker image with CalculiX CrunchiX 2.24 from
+[CalculiX-CrunchiX-MultiSolver](https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver),
+with MUMPS as the default solver, and
+[abq2ccx](https://github.com/sandervdbroek/abq2ccx) to convert Abaqus decks.
+`ccx-submit` runs a job in the background and emails you when it ends.
+
+## 1. Build the image
+
+```bash
+docker build -t ccx-mumps .
+```
+
+The first build compiles CalculiX and takes several minutes. The image runs on
+the type of machine that built it (ARM64 on an Apple Silicon Mac). For an x86_64
+Linux machine or cluster, see section 7.
+
+## 2. Submit a job
+
+Try the example, without email. It ends with "cantilever finished", and
+`examples/cantilever.dat` shows a tip deflection of -2.98 mm.
+
+```bash
+./ccx-submit --no-email --wait examples/cantilever.inp
+```
+
+Run your own job in the background with 6 threads and get an email at the end:
+
+```bash
+./ccx-submit -n 6 ~/models/bracket.inp
+```
+
+You can close the terminal after submitting. The results (`.frd`, `.dat`, `.sta`)
+and the full solver output (`bracket.ccx.log`) are written next to the deck.
+
+| Task | Command |
+|:--|:--|
+| Follow a job | `tail -f ~/models/bracket.ccx.log` |
+| List running jobs | `docker ps --filter label=ccx-submit` |
+| Stop a job | `docker stop <name>` (the name is printed at submission) |
+| Limit memory | `./ccx-submit -m 12g job.inp` |
+| Send to someone else | `./ccx-submit -t colleague@example.com job.inp` |
+| All options | `./ccx-submit --help` |
+
+## 3. Set up email
+
+```bash
+mkdir -p ~/.config/ccx-submit
+```
+
+```bash
+cp smtp.env.example ~/.config/ccx-submit/smtp.env
+```
+
+```bash
+chmod 600 ~/.config/ccx-submit/smtp.env
+```
+
+Fill in the file with your mail server's details, then send a test message:
+
+```bash
+./ccx-submit --test-email
+```
+
+The password is stored as plain text, so use an app password if your provider
+offers them. Gmail requires one: host `smtp.gmail.com`, port `587`, `starttls`.
+
+The email says whether the job finished, failed or was stopped, and includes the
+run time, peak memory, error messages, output files and the last lines of the log.
+
+## 4. Convert an Abaqus deck
+
+Go to the deck's folder and convert it:
+
+```bash
+cd ~/models
+```
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work ccx-mumps abq2ccx bracket.inp
+```
+
+This writes `bracket_ccx.inp` and a report, `bracket_ccx.log`. Read the warnings
+in the report before you trust the model, then submit the converted deck from
+this repository's folder:
+
+```bash
+./ccx-submit -n 6 ~/models/bracket_ccx.inp
+```
+
+The options are in the
+[abq2ccx user guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/user-guide.md).
+
+## 5. Run without the script
+
+```bash
+cd ~/models
+```
+
+```bash
+docker run --rm -it --user "$(id -u):$(id -g)" -e OMP_NUM_THREADS=6 -v "$PWD":/work ccx-mumps ccx bracket
+```
+
+Give the job name without `.inp`. `OMP_NUM_THREADS` sets the number of CPU threads.
+
+## 6. Good to know
+
+- **Solver setting in the deck.** MUMPS is used unless the deck says otherwise.
+  Decks exported from other tools often contain `SOLVER=PARDISO`, `SPOOLES` or
+  `PASTIX`, which are not in this image. `ccx-submit` refuses these; delete the
+  parameter or change it to `SOLVER=MUMPS`.
+- **Included files** (`*INCLUDE`) must be in the deck's folder or below it. The
+  container cannot see anything else.
+- **Deck names** cannot contain spaces. Folder names can.
+- **Memory.** MUMPS keeps the whole factorization in memory. A solid block with
+  86,000 equations needed 1.1 GB; one with 200,000 ran out with 2.7 GB free. On a
+  Mac, Docker only gets the memory of its virtual machine. With Colima, change it
+  as below; this stops all running containers.
+
+  ```bash
+  colima stop
+  ```
+
+  ```bash
+  colima start --cpu 8 --memory 24
+  ```
+
+- **When no email is sent.** Restarting Docker or the computer kills the job
+  without an email. If the mail server cannot be reached, delivery is tried 5
+  times over about 8 minutes; the reason for a failure is at the end of `JOB.ccx.log`.
+- **Sleep.** A sleeping laptop pauses the job. On a Mac, `caffeinate -s` in a
+  second terminal prevents this while the power adapter is connected.
+- **CalculiX version.** The image uses release `v2.24-multisolver-0.2`. To build
+  another tag or branch, add `--build-arg CCX_REF=<tag>` to the build command.
+- **abq2ccx version.** The image uses release 1.8.1. To build another release,
+  add `--build-arg ABQ2CCX_VERSION=<version>`; CalculiX is not recompiled.
+
+## 7. Run on a Linux cluster
+
+Each [release](https://github.com/sandervdbroek/ccxdocker/releases) has a ready-made
+image for x86_64 Linux. Download it on the cluster; no login is needed:
+
+```bash
+wget https://github.com/sandervdbroek/ccxdocker/releases/latest/download/ccx-mumps-amd64.tar.gz
+```
+
+### With Apptainer or Singularity (most clusters)
+
+Convert the image once. With Singularity, type `singularity` instead of `apptainer`.
+
+```bash
+apptainer build ccx-mumps.sif docker-archive:ccx-mumps-amd64.tar.gz
+```
+
+Then submit jobs through the cluster's scheduler. For Slurm, save this as
+`bracket.sh` in the deck's folder and run `sbatch bracket.sh`:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=bracket
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=12:00:00
+#SBATCH --mail-type=END,FAIL
+#SBATCH --mail-user=me@example.com
+
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+apptainer exec --bind "$PWD" ~/ccx-mumps.sif ccx-job run bracket
+```
+
+Use one node and one task: this CalculiX runs on many cores but not across nodes.
+
+Here Slurm sends the email. To get the more detailed email from section 3
+instead, remove the two `mail` lines, put `smtp.env` on the cluster and add the
+line below before `apptainer`. This only works if the compute nodes can reach
+your mail server.
+
+```bash
+export SMTP_CONFIG=$HOME/.config/ccx-submit/smtp.env
+```
+
+### With Docker
+
+```bash
+docker load -i ccx-mumps-amd64.tar.gz
+```
+
+```bash
+./ccx-submit -i ccx-mumps:amd64 -n 16 bracket.inp
+```
+
+### Make a new release
+
+GitHub builds and tests the image on every push to `main`. Pushing a tag also
+publishes it as a release:
+
+```bash
+git tag v1.1 && git push origin v1.1
+```

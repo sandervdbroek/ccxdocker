@@ -1,0 +1,9 @@
+smtp.env
+*.log
+*.frd
+*.dat
+*.sta
+*.cvg
+*.12d
+*.sif
+.DS_Store

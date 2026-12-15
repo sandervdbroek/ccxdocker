@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Run a CalculiX job in Docker and send an email when it ends.
+# Works with the bash 3.2 that ships with macOS.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ccx-submit [options] JOB[.inp]
+       ccx-submit --test-email
+
+Runs JOB in the background. Results and JOB.ccx.log are written next to the deck.
+
+  -n, --threads N      CPU threads (default: all CPUs Docker has)
+  -m, --memory SIZE    memory limit, for example 12g (default: no limit)
+  -t, --to ADDRESS     send the email here instead of MAIL_TO
+      --no-email       do not send an email
+  -w, --wait           stay attached and show the output; Ctrl-C stops the job
+  -e, --env VAR=VALUE  set an environment variable for ccx
+  -c, --config FILE    SMTP settings (default: ~/.config/ccx-submit/smtp.env)
+  -i, --image NAME     Docker image (default: ccx-mumps)
+      --test-email     send a test message and exit
+  -h, --help           show this help
+EOF
+}
+
+die() { echo "ccx-submit: $*" >&2; exit 2; }
+
+image=${CCX_IMAGE:-ccx-mumps}
+config=${CCX_SMTP_CONFIG:-$HOME/.config/ccx-submit/smtp.env}
+threads='' memory='' to='' deck=''
+email=yes wait=no test_email=no
+user_env=()
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    -n|--threads|-m|--memory|-t|--to|-e|--env|-c|--config|-i|--image)
+      [ $# -ge 2 ] || die "$1 needs a value" ;;
+  esac
+  case $1 in
+    -n|--threads) threads=$2; shift 2 ;;
+    -m|--memory)  memory=$2; shift 2 ;;
+    -t|--to)      to=$2; shift 2 ;;
+    -e|--env)     user_env+=(--env "$2"); shift 2 ;;
+    -c|--config)  config=$2; shift 2 ;;
+    -i|--image)   image=$2; shift 2 ;;
+    --no-email)   email=no; shift ;;
+    -w|--wait)    wait=yes; shift ;;
+    --test-email) test_email=yes; shift ;;
+    -h|--help)    usage; exit 0 ;;
+    -*)           die "unknown option $1 (see --help)" ;;
+    *)            [ -z "$deck" ] || die "give one job at a time"
+                  deck=$1; shift ;;
+  esac
+done
+
+case $threads in *[!0-9]*|0) die "--threads needs a positive number" ;; esac
+docker info >/dev/null 2>&1 || die "Docker is not running"
+docker image inspect "$image" >/dev/null 2>&1 ||
+  die "image '$image' not found; build it with: docker build -t $image ."
+
+# Options shared by every container started below. Running as the current user
+# makes the result files belong to you.
+common=(--rm --user "$(id -u):$(id -g)" --env "HOST_NAME=$(hostname)")
+[ ${#user_env[@]} -eq 0 ] || common+=("${user_env[@]}")
+
+# Use local time in the log and the email (the container has no time zones).
+offset=$(date +%z)
+case $offset in -*) sign=+ ;; *) sign=- ;; esac
+common+=(--env "TZ=<$offset>$sign${offset:1:2}:${offset:3:2}")
+
+if [ "$email" = yes ]; then
+  [ -f "$config" ] || die "no SMTP settings at $config
+Copy smtp.env.example there and fill it in, or use --no-email."
+  case $(ls -lL "$config") in
+    ????------*) ;;
+    *) echo "ccx-submit: warning: other users can read $config; run: chmod 600 '$config'" >&2 ;;
+  esac
+  config=$(cd "$(dirname "$config")" && pwd -P)/$(basename "$config")
+  common+=(--mount "type=bind,\"source=$config\",target=/run/smtp.env,readonly"
+           --env SMTP_CONFIG=/run/smtp.env --env "MAIL_TO=$to")
+fi
+
+if [ "$test_email" = yes ]; then
+  [ "$email" = yes ] || die "--test-email and --no-email do not go together"
+  exec docker run "${common[@]}" "$image" ccx-job test-email
+fi
+
+[ -n "$deck" ] || { usage >&2; exit 2; }
+deck=${deck%.inp}
+[ -f "$deck.inp" ] || die "$deck.inp not found"
+folder=$(cd "$(dirname "$deck")" && pwd -P)
+job=$(basename "$deck")
+case $job in *[[:space:]]*) die "CalculiX does not support spaces in the deck name: $job.inp" ;; esac
+
+common+=(--mount "type=bind,\"source=$folder\",target=/work" --workdir /work)
+
+# Catch mistakes now, not after the job has gone to the background.
+status=0
+docker run "${common[@]}" "$image" ccx-job check "$job" || status=$?
+[ $status -ne 2 ] || die "job not started"
+[ $status -eq 0 ] || die "job not started: Docker cannot use $folder.
+Colima and Docker Desktop only share some folders with containers, by default
+your home folder."
+
+# The name is fixed per deck, so Docker refuses to run the same deck twice at once.
+name=ccx-$(printf %s "$job" | tr -c 'A-Za-z0-9_.-' _)-$(printf %s "$folder/$job" | cksum | cut -d' ' -f1)
+if [ -n "$(docker ps --quiet --filter "name=^/$name\$")" ]; then
+  die "$job is already running in this folder (container $name)"
+fi
+
+options=(--name "$name" --label ccx-submit --stop-timeout 60 --env "HOST_DIR=$folder")
+[ -z "$threads" ] || options+=(--env "OMP_NUM_THREADS=$threads")
+# Equal memory and swap limits: fail clearly instead of swapping for days.
+[ -z "$memory" ] || options+=(--memory "$memory" --memory-swap "$memory")
+
+if [ "$wait" = yes ]; then
+  if [ -t 0 ] && [ -t 1 ]; then options+=(--interactive --tty); fi
+  exec docker run "${common[@]}" "${options[@]}" "$image" ccx-job run "$job"
+fi
+
+docker run --detach "${common[@]}" "${options[@]}" "$image" ccx-job run "$job" >/dev/null
+cat <<EOF
+Started $job
+  follow:  tail -f '$folder/$job.ccx.log'
+  stop:    docker stop $name
+  list:    docker ps --filter label=ccx-submit
+EOF

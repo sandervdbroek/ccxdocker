@@ -1,0 +1,71 @@
+# Builds and tests the x86_64 image. A tag such as v1.0 also publishes it as a release.
+name: Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write  # to create the release
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          docker build --target build -t ccx-build .
+          docker build -t ccx-mumps:amd64 .
+
+      - name: Submit the example with ccx-submit
+        run: |
+          ./ccx-submit -i ccx-mumps:amd64 --no-email --wait examples/cantilever.inp
+          grep -E -- '-2\.98[0-9]+E\+00$' examples/cantilever.dat
+
+      - name: Run the official CalculiX test suite
+        run: |
+          docker run --rm --ulimit stack=-1 ccx-build bash -c '
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends python3 > /dev/null
+            cd /src
+            known=test_NewLib/ci_known_failures
+            OMP_NUM_THREADS=1 python3 test_NewLib/run_official_testsuite.py \
+              --custom-bin /build/CalculiX --threads-per-job 1 --max-workers "$(nproc)" --timeout 180 \
+              --known-failures $known/upstream.txt --known-failures $known/ubuntu-24.04-mumps.txt
+          ' > suite.log 2>&1 || { tail -60 suite.log; exit 1; }
+          tail -12 suite.log
+
+      - name: Save the image
+        run: |
+          mkdir dist
+          docker save ccx-mumps:amd64 | gzip > dist/ccx-mumps-amd64.tar.gz
+          # CalculiX is GPL: publish the matching source next to the binary.
+          docker run --rm ccx-build git -C /src archive --format=tar.gz --prefix=calculix/ HEAD \
+            > dist/calculix-source.tar.gz
+          ls -lh dist
+
+      - name: Run the saved image with Singularity
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq singularity-container > /dev/null
+          singularity build ccx-mumps.sif docker-archive:dist/ccx-mumps-amd64.tar.gz
+          mkdir job && cp examples/cantilever.inp job && cd job
+          export OMP_NUM_THREADS=2
+          singularity exec --bind "$PWD" ../ccx-mumps.sif ccx-job run cantilever
+          grep -E -- '-2\.98[0-9]+E\+00$' cantilever.dat
+          singularity exec ../ccx-mumps.sif abq2ccx --version
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes \
+          "\`ccx-mumps-amd64.tar.gz\` is the image for x86_64 Linux; the README explains how to run it on a cluster. \`calculix-source.tar.gz\` is the CalculiX source it was built from."
