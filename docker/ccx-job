@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Run one CalculiX job inside the container and email the result.
+"""Run one CalculiX job and email the result.
 
-Normally started by ccx-submit on the host:
+Normally started by ccx-submit. In the container:
 
     ccx-job check JOB     validate the deck and the email settings, run nothing
     ccx-job run JOB       run JOB.inp, write JOB.ccx.log, send an email at the end
-    ccx-job test-email    send a test message
 
-The job folder is the current directory (/work). Email is enabled when
-SMTP_CONFIG points to a settings file (see smtp.env.example).
+On any machine with Python 3.6 or newer, so also outside the container:
+
+    ccx-job check-email            validate the email settings
+    ccx-job test-email             send a test message
+    ccx-job watch JOB COMMAND...   run COMMAND, then email the result in JOB.ccx.log
+
+The job folder is the current directory. Email is enabled when SMTP_CONFIG
+points to a settings file (see smtp.env.example).
 """
 
 import collections
@@ -44,6 +49,13 @@ def load_config():
     path = os.environ.get("SMTP_CONFIG")
     if not path:
         return None
+    try:
+        return read_config(path)
+    except ConfigError as error:
+        raise ConfigError(f"{error}\nSMTP settings file: {os.environ.get('HOST_CONFIG', path)}")
+
+
+def read_config(path):
     values = {}
     try:
         with open(path, encoding="utf-8") as handle:
@@ -81,7 +93,8 @@ def load_config():
         if not config[key]:
             raise ConfigError(f"{name} is not set in the SMTP settings")
     if config["user"] and not config["password"]:
-        raise ConfigError("SMTP_USER is set but SMTP_PASSWORD is empty")
+        raise ConfigError("SMTP_USER is set but SMTP_PASSWORD is empty.\n"
+                          "If your mail server needs no login, leave both empty.")
     return config
 
 
@@ -182,6 +195,63 @@ def result_files(job, since):
     return [f"  {name}  ({size(length)})" for length, name in sorted(found, reverse=True)]
 
 
+def summary(job):
+    """Return the subject and text of the email, taken from JOB.ccx.log."""
+    tail = collections.deque(maxlen=30)
+    errors, warnings, follow = [], 0, 0
+    started = threads = elapsed = peak = None
+    status = "FAILED (did not start)"
+    try:
+        with open(job + ".ccx.log", encoding="utf-8", errors="replace") as log:
+            for line in log:
+                # Our own line can follow unfinished output of a crashed ccx.
+                line, own, text = line.rstrip().partition("ccx-job: ")
+                if own:
+                    begin = re.search(r" started (\S+ \S+ \S+) with (\d+) thread", text)
+                    end = re.search(r" (finished|STOPPED|FAILED \(.+\)) after (.+)", text)
+                    memory = re.match(r"peak memory (.+)", text)
+                    if begin:
+                        started, threads = begin.groups()
+                        status = "FAILED (interrupted)"
+                    elif end:
+                        status, elapsed = end.groups()
+                    elif memory:
+                        peak = memory.group(1)
+                if not line.strip():
+                    continue
+                tail.append(line)
+                if "*ERROR" in line:
+                    follow = 3
+                if "*WARNING" in line:
+                    warnings += 1
+                if follow and len(errors) < 30:
+                    errors.append(line)
+                    follow -= 1
+    except FileNotFoundError:
+        pass
+
+    facts = [
+        ("Job", job),
+        ("Result", status),
+        ("Folder", os.environ.get("HOST_DIR", os.getcwd())),
+        ("Machine", os.environ.get("HOST_NAME", os.uname().nodename)),
+        ("Started", started),
+        ("Elapsed", elapsed),
+        ("Threads", threads),
+        ("Peak memory", peak),
+        ("Warnings", warnings),
+    ]
+    body = [f"{name + ':':<13} {value}" for name, value in facts if value is not None]
+    if errors:
+        body += ["", "Errors:", *errors]
+    if started:
+        since = datetime.datetime.strptime(started, "%Y-%m-%d %H:%M:%S %z").timestamp()
+        body += ["", "Output files:", *(result_files(job, since) or ["  none"])]
+        body += ["", f"Last lines of {job}.ccx.log:", *tail]
+    subject = f"[ccx] {job} {status}" + (f", {elapsed}" if elapsed else "")
+    return subject, "\n".join(body) + "\n"
+
+
 def run(job):
     config = load_config()
     check_deck(job)
@@ -202,9 +272,7 @@ def run(job):
     def report(text):
         emit(f"ccx-job: {text}\n")
 
-    tail = collections.deque(maxlen=30)
-    errors, warnings, follow, completed = [], 0, 0, False
-    stopped = False
+    completed = stopped = False
     started = datetime.datetime.now().astimezone()
     report(f"{job} started {started:%Y-%m-%d %H:%M:%S %z} with {threads} thread(s)")
 
@@ -223,15 +291,6 @@ def run(job):
 
     for line in process.stdout:
         emit(line)
-        if line.strip():
-            tail.append(line.rstrip())
-        if "*ERROR" in line:
-            follow = 3
-        if "*WARNING" in line:
-            warnings += 1
-        if follow and line.strip() and len(errors) < 30:
-            errors.append(line.rstrip())
-            follow -= 1
         if "Job finished" in line:
             completed = True
     code = process.wait()
@@ -254,30 +313,38 @@ def run(job):
     else:
         status = f"FAILED (exit code {code})"
         code = code or 1
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
+    report(f"peak memory {size(peak)}")
     report(f"{job} {status} after {elapsed}")
 
     if config:
-        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
-        body = [
-            f"Job:          {job}",
-            f"Result:       {status}",
-            f"Folder:       {os.environ.get('HOST_DIR', os.getcwd())}",
-            f"Machine:      {os.environ.get('HOST_NAME', os.uname().nodename)}",
-            f"Started:      {started:%Y-%m-%d %H:%M:%S %z}",
-            f"Elapsed:      {elapsed}",
-            f"Threads:      {threads}",
-            f"Peak memory:  {size(peak)}",
-            f"Warnings:     {warnings}",
-        ]
-        if errors:
-            body += ["", "Errors:", *errors]
-        body += ["", "Output files:", *(result_files(job, started.timestamp()) or ["  none"])]
-        body += ["", f"Last lines of {job}.ccx.log:", *tail, ""]
         # After "docker stop" there is little time left, so try only once.
-        send(config, f"[ccx] {job} {status}, {elapsed}", "\n".join(body),
-             (0,) if stopped else RETRY_DELAYS, report)
+        send(config, *summary(job), (0,) if stopped else RETRY_DELAYS, report)
     log.close()
     return code
+
+
+def watch(job, command):
+    """Run a command that lasts as long as the job, then send the email."""
+    config = load_config()
+    if not config:
+        raise ConfigError("no SMTP settings file was given")
+    process = subprocess.Popen(command)
+    # Ctrl-C reaches the command by itself; "kill" and Slurm may only reach us.
+    signal.signal(signal.SIGINT, lambda signum, frame: None)
+    signal.signal(signal.SIGTERM, lambda signum, frame: process.terminate())
+    code = process.wait()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    subject, body = summary(job)
+    with open(job + ".ccx.log", "a", encoding="utf-8") as log:
+        def report(text):
+            for stream in (sys.stdout, log):
+                stream.write(f"ccx-job: {text}\n")
+                stream.flush()
+        send(config, subject, body, RETRY_DELAYS, report)
+    return code if code >= 0 else 128 - code
 
 
 def main():
@@ -289,10 +356,17 @@ def main():
             return 0
         if len(arguments) == 2 and arguments[0] == "run":
             return run(arguments[1])
-        if arguments == ["test-email"]:
+        if len(arguments) > 2 and arguments[0] == "watch":
+            return watch(arguments[1], arguments[2:])
+        if arguments in (["check-email"], ["test-email"]):
             config = load_config()
             if not config:
                 raise ConfigError("no SMTP settings file was given")
+            if arguments == ["check-email"]:
+                return 0
+            print(f"server: {config['host']} port {config['port']}, "
+                  f"encryption: {config['security']}, login: {config['user'] or 'none'}\n"
+                  f"from: {config['from']}, to: {config['to']}", flush=True)
             machine = os.environ.get("HOST_NAME", os.uname().nodename)
             sent = send(config, "[ccx] test message",
                         f"Email from ccx-submit on {machine} works.\n", (0,), print)

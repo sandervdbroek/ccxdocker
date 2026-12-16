@@ -74,6 +74,19 @@ offset=$(date +%z)
 case $offset in -*) sign=+ ;; *) sign=- ;; esac
 common+=(--env "TZ=<$offset>$sign${offset:1:2}:${offset:3:2}")
 
+# On Linux, send the email from this machine: a container cannot always reach the
+# mail server, for example in rootless Docker. Elsewhere, or without Python, the
+# container sends it.
+host_job=''
+if [ "$email" = yes ] && [ "$(uname)" = Linux ]; then
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  host_job=$(dirname "$self")/docker/ccx-job
+  if [ ! -f "$host_job" ] ||
+     ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null; then
+    host_job=''
+  fi
+fi
+
 if [ "$email" = yes ]; then
   [ -f "$config" ] || die "no SMTP settings at $config
 Copy smtp.env.example there and fill it in, or use --no-email."
@@ -82,12 +95,23 @@ Copy smtp.env.example there and fill it in, or use --no-email."
     *) echo "ccx-submit: warning: other users can read $config; run: chmod 600 '$config'" >&2 ;;
   esac
   config=$(cd "$(dirname "$config")" && pwd -P)/$(basename "$config")
-  common+=(--mount "type=bind,\"source=$config\",target=/run/smtp.env,readonly"
-           --env SMTP_CONFIG=/run/smtp.env --env "MAIL_TO=$to")
+  if [ -n "$host_job" ]; then
+    export SMTP_CONFIG=$config MAIL_TO=$to
+    python3 "$host_job" check-email || die "fix the email settings, or use --no-email"
+  else
+    common+=(--mount "type=bind,\"source=$config\",target=/run/smtp.env,readonly"
+             --env SMTP_CONFIG=/run/smtp.env --env "HOST_CONFIG=$config" --env "MAIL_TO=$to")
+  fi
 fi
 
 if [ "$test_email" = yes ]; then
   [ "$email" = yes ] || die "--test-email and --no-email do not go together"
+  echo "settings: $config"
+  if [ -n "$host_job" ]; then
+    echo "sending from: this machine"
+    exec python3 "$host_job" test-email
+  fi
+  echo "sending from: the container"
   exec docker run "${common[@]}" "$image" ccx-job test-email
 fi
 
@@ -128,12 +152,22 @@ if [ -n "$memory" ]; then
     echo "ccx-submit: warning: Docker cannot limit memory on this machine; -m has no effect" >&2
 fi
 
+if [ -n "$host_job" ]; then
+  cd "$folder"
+  rm -f "$job.ccx.log"  # the email is made from this file, so it must not be an old one
+fi
+
 if [ "$wait" = yes ]; then
   if [ -t 0 ] && [ -t 1 ]; then options+=(--interactive --tty); fi
-  exec docker run "${common[@]}" "${options[@]}" "$image" ccx-job run "$job"
+  command=(docker run "${common[@]}" "${options[@]}" "$image" ccx-job run "$job")
+  [ -z "$host_job" ] || exec python3 "$host_job" watch "$job" "${command[@]}"
+  exec "${command[@]}"
 fi
 
 docker run --detach "${common[@]}" "${options[@]}" "$image" ccx-job run "$job" >/dev/null
+if [ -n "$host_job" ]; then
+  nohup python3 "$host_job" watch "$job" docker wait "$name" </dev/null >/dev/null 2>&1 &
+fi
 cat <<EOF
 Started $job
   follow:  tail -f '$folder/$job.ccx.log'

@@ -63,8 +63,15 @@ Fill in the file with your mail server's details, then send a test message:
 ./ccx-submit --test-email
 ```
 
+It shows the settings file and server it uses and, if sending fails, the reason. If
+your mail server needs no login, leave `SMTP_USER` and `SMTP_PASSWORD` empty.
+
 The password is stored as plain text, so use an app password if your provider
 offers them. Gmail requires one: host `smtp.gmail.com`, port `587`, `starttls`.
+
+On Linux, the email is sent by the machine itself, because a container cannot always
+reach the mail server. This needs Python 3.6 or newer and the whole repository, not
+just the `ccx-submit` file. Otherwise, and on a Mac, the container sends it.
 
 The email says whether the job finished, failed or was stopped, and includes the
 run time, peak memory, error messages, output files and the last lines of the log.
@@ -126,9 +133,10 @@ Give the job name without `.inp`. `OMP_NUM_THREADS` sets the number of CPU threa
   colima start --cpu 8 --memory 24
   ```
 
-- **When no email is sent.** Restarting Docker or the computer kills the job
-  without an email. If the mail server cannot be reached, delivery is tried 5
-  times over about 8 minutes; the reason for a failure is at the end of `JOB.ccx.log`.
+- **When no email is sent.** Restarting the computer kills the job without an
+  email. On a Mac, so does restarting Docker. If the mail server cannot be
+  reached, delivery is tried 5 times over about 8 minutes; the reason for a
+  failure is at the end of `JOB.ccx.log`.
 - **Sleep.** A sleeping laptop pauses the job. On a Mac, `caffeinate -s` in a
   second terminal prevents this while the power adapter is connected.
 - **CalculiX version.** The image uses release `v2.24-multisolver-0.2`. To build
