@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: ccx-submit [options] JOB[.inp]...
-       ccx-submit --convert JOB[.inp]...
+       ccx-submit --convert [--approximate] JOB[.inp]...
        ccx-submit --test-email
        ccx-submit --unload
 
@@ -25,11 +25,15 @@ Several jobs run one after another, with one email when all have ended.
   -f, --image-file F   load the image from this file if Docker does not have it
   -u, --unload         remove the image after the job, or now if no job is given;
                        it stays as long as another container uses it
+      --viewer FILE    also make JOB.html, a page that shows the results in 3D;
+                       FILE is the web version of ccxview, ccxview.html
   -p, --paraview       also convert the results for ParaView: open JOB.pvd
       --windows-folder PATH
                        the deck's folder as Windows sees it, linked in the email
       --convert        convert an Abaqus deck to JOB_ccx.inp and exit
                        (exit code 3: converted, but read the warnings)
+      --approximate    with --convert: replace what CalculiX does not have by the
+                       closest it has, such as a Riks step by a static one
       --test-email     send a test message and exit
   -h, --help           show this help
 EOF
@@ -40,14 +44,15 @@ die() { warn "$@"; exit 2; }
 
 image=${CCX_IMAGE:-ccx-mumps}
 config=${CCX_SMTP_CONFIG:-$HOME/.config/ccx-submit/smtp.env}
-threads='' memory='' to='' image_file='' windows_folder='' parallel=1
+threads='' memory='' to='' image_file='' windows_folder='' viewer='' parallel=1
 email=yes wait=no test_email=no convert=no unload=no paraview=no
+abq2ccx=(abq2ccx --brief --strict)
 user_env=() decks=()
 
 while [ $# -gt 0 ]; do
   case $1 in
     -n|--threads|-m|--memory|-t|--to|-e|--env|-c|--config|-i|--image|\
-    -f|--image-file|--windows-folder|-j|--parallel)
+    -f|--image-file|--windows-folder|--viewer|-j|--parallel)
       [ $# -ge 2 ] || die "$1 needs a value" ;;
   esac
   case $1 in
@@ -60,9 +65,11 @@ while [ $# -gt 0 ]; do
     -i|--image)   image=$2; shift 2 ;;
     -f|--image-file) image_file=$2; shift 2 ;;
     --windows-folder) windows_folder=$2; shift 2 ;;
+    --viewer)     viewer=$2; shift 2 ;;
     -u|--unload)  unload=yes; shift ;;
     -p|--paraview) paraview=yes; shift ;;
     --convert)    convert=yes; shift ;;
+    --approximate) abq2ccx+=(--approximate); shift ;;
     --no-email)   email=no; shift ;;
     -w|--wait)    wait=yes; shift ;;
     --test-email) test_email=yes; shift ;;
@@ -74,7 +81,13 @@ done
 
 case $threads in *[!0-9]*|0) die "--threads needs a positive number" ;; esac
 case $parallel in *[!0-9]*|0|'') die "--parallel needs a positive number" ;; esac
+[ ${#abq2ccx[@]} -eq 3 ] || [ $convert = yes ] || die "--approximate only goes with --convert"
 [ $unload = no ] || [ $wait = no ] || die "--unload and --wait do not go together"
+if [ -n "$viewer" ]; then
+  [ -f "$viewer" ] || die "$viewer not found"
+  grep -q ccxview "$viewer" || die "$viewer is not the web version of ccxview"
+  viewer=$(cd "$(dirname "$viewer")" && pwd -P)/$(basename "$viewer")
+fi
 docker info >/dev/null 2>&1 || die "Docker is not running"
 
 # Loading, starting and removing must not overlap when several jobs share the image.
@@ -220,7 +233,7 @@ if [ $convert = yes ]; then
   for path in "${paths[@]}"; do
     select_job "$path"
     status=0
-    docker run "${common[@]}" "${job_options[@]}" "$image" abq2ccx --brief --strict "$job.inp" || status=$?
+    docker run "${common[@]}" "${job_options[@]}" "$image" "${abq2ccx[@]}" "$job.inp" || status=$?
     # 3 means that there were only warnings: anything else is worse.
     if [ $status -ne 0 ] && { [ $worst -eq 0 ] || [ $worst -eq 3 ]; }; then worst=$status; fi
   done
@@ -270,10 +283,19 @@ Jobs in one folder would overwrite each other's restart data. Run them without
 fi
 
 options=(--label ccx-submit --stop-timeout 60)
+image_has() { docker run --rm "$image" sh -c "command -v $1" >/dev/null; }
 if [ $paraview = yes ]; then
   options+=(--env CCX_PARAVIEW=yes)
-  docker run --rm "$image" sh -c 'command -v frd2paraview' >/dev/null ||
+  image_has frd2paraview ||
     warn "warning: the image '$image' is too old to convert results for ParaView"
+fi
+if [ -n "$viewer" ]; then
+  if image_has frd2html; then
+    options+=(--mount "type=bind,\"source=$viewer\",target=/run/ccxview.html,readonly"
+              --env CCX_VIEWER=/run/ccxview.html)
+  else
+    warn "warning: the image '$image' is too old to make a page with the results"
+  fi
 fi
 [ -z "$threads" ] || options+=(--env "OMP_NUM_THREADS=$threads")
 # Equal memory and swap limits: fail clearly instead of swapping for days.

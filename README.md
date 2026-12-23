@@ -42,6 +42,7 @@ and the full solver output (`bracket.ccx.log`) are written next to the deck.
 | Limit memory | `./ccx-submit -m 12g job.inp` |
 | Run several decks, one after another | `./ccx-submit -n 6 a.inp b.inp c.inp` |
 | Run up to 3 decks at the same time | `./ccx-submit -n 2 -j 3 a.inp b.inp c.inp` |
+| Also make a page with the results in 3D | `./ccx-submit --viewer ccxview.html job.inp` |
 | Also convert the results for ParaView | `./ccx-submit -p job.inp` |
 | Send to someone else | `./ccx-submit -t colleague@example.com job.inp` |
 | All options | `./ccx-submit --help` |
@@ -49,6 +50,15 @@ and the full solver output (`bracket.ccx.log`) are written next to the deck.
 Several decks give one email when all have ended (on a Mac, one per deck). Decks that
 write restart files with `*RESTART, WRITE, OVERLAY` can only run at the same time if
 each has its own folder, because CalculiX uses the same file name for all of them.
+
+With `--viewer`, each job also gets `job.html`: one file with the results and a viewer, which
+opens in a browser without installing anything. The email links to it. The viewer is
+[ccxview](https://github.com/BasemRajjoub/ccxview), which is not part of this repository.
+Download `ccxview-web.zip` from its
+[releases](https://github.com/BasemRajjoub/ccxview/releases) and unpack `ccxview.html`. Read its
+license first: it is free for personal use, small companies and non-commercial research, and
+others need a paid license. Results of more than 1 GB are too large for such a page. For older
+results: `python3 docker/frd2html ccxview.html job.frd`.
 
 With `-p`, open `job.pvd` in [ParaView](https://www.paraview.org) and keep the folder
 `job_paraview` next to it. Results have the names you know from Abaqus, such as `U`, `S` and
@@ -100,6 +110,10 @@ in the report before you trust the model, then submit the converted deck:
 ```bash
 ./ccx-submit -n 6 ~/models/bracket_ccx.inp
 ```
+
+If CalculiX lacks something the deck needs, the converter leaves it out and says so. With
+`--convert --approximate` it writes the closest equivalent instead, such as a plain static step
+for a Riks step. Each replacement is marked `[APPROX]` and gives a simpler model than yours.
 
 `abq2ccx` has more options, described in its
 [user guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/user-guide.md). To use

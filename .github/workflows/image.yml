@@ -32,8 +32,13 @@ jobs:
         run: |
           mkdir several && cd several
           for name in a b c; do cp ../examples/cantilever.inp $name.inp; done
-          ../ccx-submit -i ccx-mumps:amd64 --no-email --wait --paraview -n 1 -j 2 a b c.inp
-          for name in a b c; do grep -E -- '-2\.98[0-9]+E\+00$' $name.dat; test -s ${name}_paraview/0001.vtu; done
+          echo '<title>ccxview</title><script>var Module={}</script>' > viewer.html
+          ../ccx-submit -i ccx-mumps:amd64 --no-email --wait --paraview --viewer viewer.html -n 1 -j 2 a b c.inp
+          for name in a b c; do
+            grep -E -- '-2\.98[0-9]+E\+00$' $name.dat
+            test -s ${name}_paraview/0001.vtu
+            grep -q "/$name.frd" $name.html
+          done
 
       - name: Run the official CalculiX test suite
         run: |

@@ -62,18 +62,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=build /out/ /usr/local/
 COPY --from=abq2ccx /out/usr/local/ /usr/local/
-COPY docker/ccx-job docker/frd2paraview /usr/local/bin/
+COPY docker/ccx-job docker/frd2html docker/frd2paraview /usr/local/bin/
 COPY examples/cantilever.inp /usr/local/share/doc/ccx/
 
 # Solve a small model with both solvers. Fails the build if a library is missing.
-RUN chmod 755 /usr/local/bin/ccx-job /usr/local/bin/frd2paraview && abq2ccx --version \
+RUN chmod 755 /usr/local/bin/ccx-job /usr/local/bin/frd2* && abq2ccx --version \
     && cd "$(mktemp -d)" && cp /usr/local/share/doc/ccx/cantilever.inp . \
     && ccx cantilever | tee log \
     && grep -q "MUMPS solver" log && grep -q "Job finished" log \
     && sed 's/^\*STATIC/*STATIC, SOLVER=SPOOLES/' cantilever.inp > spooles.inp \
     && ccx spooles | tee log \
     && grep -qi "spooles solver" log && grep -q "Job finished" log \
-    && frd2paraview cantilever.frd
+    && frd2paraview cantilever.frd \
+    && echo '<title>ccxview</title><script>var Module={}</script>' > viewer.html \
+    && frd2html viewer.html cantilever.frd
 
 # Show solver output as it is produced instead of in large blocks.
 ENV GFORTRAN_UNBUFFERED_PRECONNECTED=y PYTHONUNBUFFERED=1

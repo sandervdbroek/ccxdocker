@@ -1,4 +1,5 @@
 *
 !docker/ccx-job
+!docker/frd2html
 !docker/frd2paraview
 !examples/cantilever.inp
