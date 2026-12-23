@@ -1,0 +1,4 @@
+* text=auto
+ccx-submit text eol=lf
+docker/ccx-job text eol=lf
+smtp.env.example text eol=lf

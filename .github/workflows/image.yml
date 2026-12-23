@@ -28,6 +28,13 @@ jobs:
           ./ccx-submit -i ccx-mumps:amd64 --no-email --wait examples/cantilever.inp
           grep -E -- '-2\.98[0-9]+E\+00$' examples/cantilever.dat
 
+      - name: Submit several decks at the same time
+        run: |
+          mkdir several && cd several
+          for name in a b c; do cp ../examples/cantilever.inp $name.inp; done
+          ../ccx-submit -i ccx-mumps:amd64 --no-email --wait -n 1 -j 2 a b c.inp
+          for name in a b c; do grep -E -- '-2\.98[0-9]+E\+00$' $name.dat; done
+
       - name: Run the official CalculiX test suite
         run: |
           docker run --rm --ulimit stack=-1 ccx-build bash -c '

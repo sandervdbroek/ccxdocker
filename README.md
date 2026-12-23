@@ -40,8 +40,14 @@ and the full solver output (`bracket.ccx.log`) are written next to the deck.
 | List running jobs | `docker ps --filter label=ccx-submit` |
 | Stop a job | `docker stop <name>` (the name is printed at submission) |
 | Limit memory | `./ccx-submit -m 12g job.inp` |
+| Run several decks, one after another | `./ccx-submit -n 6 a.inp b.inp c.inp` |
+| Run up to 3 decks at the same time | `./ccx-submit -n 2 -j 3 a.inp b.inp c.inp` |
 | Send to someone else | `./ccx-submit -t colleague@example.com job.inp` |
 | All options | `./ccx-submit --help` |
+
+Several decks give one email when all have ended (on a Mac, one per deck). Decks that
+write restart files with `*RESTART, WRITE, OVERLAY` can only run at the same time if
+each has its own folder, because CalculiX uses the same file name for all of them.
 
 ## 3. Set up email
 
@@ -78,26 +84,20 @@ run time, peak memory, error messages, output files and the last lines of the lo
 
 ## 4. Convert an Abaqus deck
 
-Go to the deck's folder and convert it:
-
 ```bash
-cd ~/models
-```
-
-```bash
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work ccx-mumps abq2ccx bracket.inp
+./ccx-submit --convert ~/models/bracket.inp
 ```
 
 This writes `bracket_ccx.inp` and a report, `bracket_ccx.log`. Read the warnings
-in the report before you trust the model, then submit the converted deck from
-this repository's folder:
+in the report before you trust the model, then submit the converted deck:
 
 ```bash
 ./ccx-submit -n 6 ~/models/bracket_ccx.inp
 ```
 
-The options are in the
-[abq2ccx user guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/user-guide.md).
+`abq2ccx` has more options, described in its
+[user guide](https://github.com/sandervdbroek/abq2ccx/blob/main/docs/user-guide.md). To use
+them, run it as in section 5, with `abq2ccx bracket.inp` instead of `ccx bracket`.
 
 ## 5. Run without the script
 
@@ -252,12 +252,18 @@ If the cluster uses Slurm, save this as `bracket.sh` in the deck's folder and ru
     `loginctl enable-linger` once. Some clusters only let an administrator do this.
   - The memory limit `-m` does not work on every system. `ccx-submit` warns you if
     it has no effect.
-  - In the `docker run` commands of sections 4 and 5, use `--user 0:0` instead of
+  - In the `docker run` command of section 5, use `--user 0:0` instead of
     `--user "$(id -u):$(id -g)"`.
 - **Shared folders.** Run jobs from a folder you own. Docker cannot write to a folder
   that you can only use as a member of a group.
 - **Network drives.** If Docker cannot open the deck's folder, it may not be allowed
   to read your home folder over the network. Run from a local scratch disk instead.
+- **Disk space.** With the options below, `ccx-submit` loads the image when it is
+  needed and removes it after your last job:
+
+  ```bash
+  ~/ccxdocker/ccx-submit --image-file ~/ccx-mumps-amd64.tar.gz --unload -n 16 ~/models/bracket.inp
+  ```
 
 ### Make a new release
 
