@@ -61,7 +61,16 @@ def read_records(frd, header, text_format, binary_format, count):
     form = int(header[-1:])
     record = struct.Struct({1: text_format, 2: binary_format,
                             3: binary_format.replace("f", "d")}[form])
-    yield from record.iter_unpack(read_exactly(frd, record.size * count))
+    start = frd.tell()
+    data = frd.read(record.size * count)
+    # With rigid bodies, CalculiX announces more temperatures than it writes.
+    end = (b"\n" + data).find(b"\n -3") if form == 1 else -1
+    if end >= 0:
+        frd.seek(start + end)
+        data = data[:end]
+    elif len(data) < record.size * count:
+        raise Truncated
+    yield from record.iter_unpack(data)
 
 
 class Mesh:
