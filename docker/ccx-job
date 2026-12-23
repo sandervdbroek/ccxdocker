@@ -38,7 +38,7 @@ import urllib.parse
 RETRY_DELAYS = (0, 30, 60, 120, 300)
 
 # Solvers CalculiX knows by name but that are not compiled into this image.
-MISSING_SOLVERS = {"SPOOLES", "PARDISO", "PASTIX", "ACCELERATE", "TAUCS", "SGI"}
+MISSING_SOLVERS = {"PARDISO", "PASTIX", "ACCELERATE", "TAUCS", "SGI"}
 
 
 class ConfigError(Exception):
@@ -182,7 +182,7 @@ def check_deck(job):
             if match and match.group(1) in MISSING_SOLVERS:
                 raise ConfigError(
                     f"{deck}, line {number}: SOLVER={match.group(1)} is not in this image.\n"
-                    "Remove the SOLVER parameter or use SOLVER=MUMPS.")
+                    "Remove the SOLVER parameter or use SOLVER=MUMPS or SOLVER=SPOOLES.")
 
 
 def oom_kills():

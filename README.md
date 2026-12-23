@@ -2,7 +2,7 @@
 
 A Docker image with CalculiX CrunchiX 2.24 from
 [CalculiX-CrunchiX-MultiSolver](https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver),
-with MUMPS as the default solver, and
+with the solvers MUMPS (default) and SPOOLES, and
 [abq2ccx](https://github.com/sandervdbroek/abq2ccx) to convert Abaqus decks.
 `ccx-submit` runs a job in the background and emails you when it ends.
 
@@ -113,10 +113,17 @@ Give the job name without `.inp`. `OMP_NUM_THREADS` sets the number of CPU threa
 
 ## 6. Good to know
 
-- **Solver setting in the deck.** MUMPS is used unless the deck says otherwise.
-  Decks exported from other tools often contain `SOLVER=PARDISO`, `SPOOLES` or
-  `PASTIX`, which are not in this image. `ccx-submit` refuses these; delete the
-  parameter or change it to `SOLVER=MUMPS`.
+- **Solver.** MUMPS is used unless the deck says otherwise. If you have problems with
+  it, choose another solver in each step of the deck, such as `*STATIC, SOLVER=SPOOLES`:
+  - `SPOOLES` is the classic CalculiX solver. It gives the same results but is slower,
+    because it uses one thread for the equations.
+  - `ITERATIVE SCALING` needs less memory and gives nearly the same results. It can crash
+    on contact with friction. Frequency and buckling steps use MUMPS anyway.
+  - Do not use `ITERATIVE CHOLESKY`: it stops early. On a solid block with a point load,
+    its displacements were 2 to 4 % off.
+
+  Decks exported from other tools often contain `SOLVER=PARDISO` or `PASTIX`, which are
+  not in this image. `ccx-submit` refuses these.
 - **Included files** (`*INCLUDE`) must be in the deck's folder or below it. The
   container cannot see anything else.
 - **Deck names** cannot contain spaces. Folder names can.

@@ -1,4 +1,4 @@
-# CalculiX CrunchiX 2.24 (Multi-Solver Edition) with the MUMPS sparse solver.
+# CalculiX CrunchiX 2.24 (Multi-Solver Edition) with the MUMPS and SPOOLES sparse solvers.
 # Builds natively on x86_64 and ARM64.
 #
 #   docker build -t ccx-mumps .
@@ -13,16 +13,19 @@ ARG CCX_NATIVE=OFF
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential gfortran cmake ninja-build pkg-config git ca-certificates \
-        libmumps-seq-dev libopenblas-pthread-dev liblapack-dev libarpack2-dev \
+        libmumps-seq-dev libspooles-dev libopenblas-pthread-dev liblapack-dev libarpack2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 --branch "$CCX_REF" \
         https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver.git /src
 
+# MUMPS is the default. SPOOLES is there as an alternative; it is slower, because its
+# multithreaded version can give other results from run to run.
 RUN cmake -S /src -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCCX_USE_MUMPS=ON \
-        -DCCX_USE_SPOOLES=OFF \
+        -DCCX_USE_SPOOLES=ON \
+        -DCCX_SPOOLES_MT=OFF \
         -DCCX_USE_PARDISO=OFF \
         -DCCX_BLAS=OPENBLAS \
         -DCCX_NATIVE="$CCX_NATIVE" \
@@ -47,12 +50,12 @@ RUN pip install --no-cache-dir --no-deps --break-system-packages --root /out \
 FROM ubuntu:24.04
 
 LABEL org.opencontainers.image.title="ccx-mumps" \
-      org.opencontainers.image.description="CalculiX CrunchiX with the MUMPS solver, and abq2ccx" \
+      org.opencontainers.image.description="CalculiX CrunchiX with the MUMPS and SPOOLES solvers, and abq2ccx" \
       org.opencontainers.image.source="https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver" \
       org.opencontainers.image.licenses="GPL-2.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libmumps-seq-5.6t64 libopenblas0-pthread liblapack3 libarpack2t64 \
+        libmumps-seq-5.6t64 libspooles2.2t64 libopenblas0-pthread liblapack3 libarpack2t64 \
         libgfortran5 libgomp1 \
         python3-minimal libpython3-stdlib ca-certificates tini \
     && rm -rf /var/lib/apt/lists/*
@@ -62,11 +65,14 @@ COPY --from=abq2ccx /out/usr/local/ /usr/local/
 COPY docker/ccx-job /usr/local/bin/ccx-job
 COPY examples/cantilever.inp /usr/local/share/doc/ccx/
 
-# Solve a small model with MUMPS. Fails the build if a library is missing.
+# Solve a small model with both solvers. Fails the build if a library is missing.
 RUN chmod 755 /usr/local/bin/ccx-job && abq2ccx --version \
     && cd "$(mktemp -d)" && cp /usr/local/share/doc/ccx/cantilever.inp . \
     && ccx cantilever | tee log \
-    && grep -q "MUMPS solver" log && grep -q "Job finished" log
+    && grep -q "MUMPS solver" log && grep -q "Job finished" log \
+    && sed 's/^\*STATIC/*STATIC, SOLVER=SPOOLES/' cantilever.inp > spooles.inp \
+    && ccx spooles | tee log \
+    && grep -qi "spooles solver" log && grep -q "Job finished" log
 
 # Show solver output as it is produced instead of in large blocks.
 ENV GFORTRAN_UNBUFFERED_PRECONNECTED=y PYTHONUNBUFFERED=1
