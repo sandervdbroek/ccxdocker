@@ -25,6 +25,7 @@ Several jobs run one after another, with one email when all have ended.
   -f, --image-file F   load the image from this file if Docker does not have it
   -u, --unload         remove the image after the job, or now if no job is given;
                        it stays as long as another container uses it
+  -p, --paraview       also convert the results for ParaView: open JOB.pvd
       --windows-folder PATH
                        the deck's folder as Windows sees it, linked in the email
       --convert        convert an Abaqus deck to JOB_ccx.inp and exit
@@ -40,7 +41,7 @@ die() { warn "$@"; exit 2; }
 image=${CCX_IMAGE:-ccx-mumps}
 config=${CCX_SMTP_CONFIG:-$HOME/.config/ccx-submit/smtp.env}
 threads='' memory='' to='' image_file='' windows_folder='' parallel=1
-email=yes wait=no test_email=no convert=no unload=no
+email=yes wait=no test_email=no convert=no unload=no paraview=no
 user_env=() decks=()
 
 while [ $# -gt 0 ]; do
@@ -60,6 +61,7 @@ while [ $# -gt 0 ]; do
     -f|--image-file) image_file=$2; shift 2 ;;
     --windows-folder) windows_folder=$2; shift 2 ;;
     -u|--unload)  unload=yes; shift ;;
+    -p|--paraview) paraview=yes; shift ;;
     --convert)    convert=yes; shift ;;
     --no-email)   email=no; shift ;;
     -w|--wait)    wait=yes; shift ;;
@@ -268,6 +270,11 @@ Jobs in one folder would overwrite each other's restart data. Run them without
 fi
 
 options=(--label ccx-submit --stop-timeout 60)
+if [ $paraview = yes ]; then
+  options+=(--env CCX_PARAVIEW=yes)
+  docker run --rm "$image" sh -c 'command -v frd2paraview' >/dev/null ||
+    warn "warning: the image '$image' is too old to convert results for ParaView"
+fi
 [ -z "$threads" ] || options+=(--env "OMP_NUM_THREADS=$threads")
 # Equal memory and swap limits: fail clearly instead of swapping for days.
 if [ -n "$memory" ]; then

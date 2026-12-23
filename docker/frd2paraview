@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Convert CalculiX results for ParaView.
+
+usage: frd2paraview JOB.frd
+
+Writes JOB.pvd, the file to open in ParaView, and the folder JOB_paraview with one file
+per increment or mode. Needs nothing but Python 3.6 or newer.
+
+Results get the names they have in Abaqus, such as U, S and PEEQ. The von Mises stress and
+the principal stresses and strains are added.
+"""
+
+import array
+import math
+import os
+import re
+import struct
+import sys
+from xml.sax.saxutils import quoteattr
+
+NAMES = {
+    "DISP": "U", "DISPI": "U_imaginary", "FORC": "RF", "FORCI": "RF_imaginary",
+    "VELO": "V", "STRESS": "S", "STRESSI": "S_imaginary",
+    "TOSTRAIN": "E", "TOSTRAII": "E_imaginary", "MESTRAIN": "E_mechanical",
+    "MESTRAII": "E_mechanical_imaginary", "PE": "PEEQ", "NDTEMP": "NT", "FLUX": "HFL",
+}
+PRINCIPALS = {"S", "E", "E_mechanical"}
+
+# Per .frd element type: the number of nodes, the VTK type, and the place in the .frd file
+# of each VTK node. In .frd files, midside nodes on vertical edges come before those of the
+# top face.
+CELLS = {
+    1: (8, 12, None),
+    2: (6, 13, None),
+    3: (4, 10, None),
+    4: (20, 25, (*range(12), 16, 17, 18, 19, 12, 13, 14, 15)),
+    5: (15, 26, (*range(9), 12, 13, 14, 9, 10, 11)),
+    6: (10, 24, None),
+    7: (3, 5, None),
+    8: (6, 22, None),
+    9: (4, 9, None),
+    10: (8, 23, None),
+    11: (2, 3, None),
+    12: (3, 21, None),
+}
+
+
+class Truncated(Exception):
+    """The file ends before the block does, because CalculiX was interrupted."""
+
+
+def read_exactly(frd, length):
+    data = frd.read(length)
+    if len(data) < length:
+        raise Truncated
+    return data
+
+
+def read_records(frd, header, text_format, binary_format, count):
+    """Yield the records of a block, as text or as numbers."""
+    form = int(header[-1:])
+    record = struct.Struct({1: text_format, 2: binary_format,
+                            3: binary_format.replace("f", "d")}[form])
+    yield from record.iter_unpack(read_exactly(frd, record.size * count))
+
+
+class Mesh:
+    def __init__(self, frd, header):
+        self.points = array.array("d")
+        self.nodes = array.array("i")
+        self.elements = array.array("i")
+        self.materials = array.array("i")
+        self.connectivity = array.array("i")
+        self.offsets = array.array("i")
+        self.types = array.array("B")
+        for node, x, y, z in read_records(frd, header, "=3x10s12s12s12sx", "=ifff", int(header[24:36])):
+            self.nodes.append(int(node))
+            self.points.extend((float(x), float(y), float(z)))
+        self.index = {node: place for place, node in enumerate(self.nodes)}
+
+    def read_elements(self, frd, header):
+        if header[-1:] == b"1":
+            elements = self.text_elements(frd)
+        else:
+            elements = self.binary_elements(frd, int(header[24:36]))
+        for number, kind, material, nodes in elements:
+            _, vtk_type, order = CELLS[kind]
+            if order:
+                nodes = [nodes[i] for i in order]
+            # A node without results, such as one of an inactive element, is not in the file.
+            if all(node in self.index for node in nodes):
+                self.elements.append(number)
+                self.materials.append(material)
+                self.connectivity.extend(self.index[node] for node in nodes)
+                self.offsets.append(len(self.connectivity))
+                self.types.append(vtk_type)
+
+    @staticmethod
+    def text_elements(frd):
+        # Up to the end marker, because fluid analyses do not write the number of elements.
+        for line in iter(frd.readline, b""):
+            if line[:3] == b" -3":
+                return
+            number, kind, material = int(line[3:13]), int(line[13:18]), line[23:28]
+            material = int(material) if material.strip().isdigit() else 0  # "WATER" in a fluid
+            nodes = []
+            while len(nodes) < CELLS[kind][0]:
+                line = frd.readline().rstrip()
+                if line[:3] != b" -2":
+                    raise Truncated
+                nodes += [int(line[i:i + 10]) for i in range(3, len(line), 10)]
+            yield number, kind, material, nodes
+        raise Truncated
+
+    @staticmethod
+    def binary_elements(frd, count):
+        for _ in range(count):
+            number, kind, _, material = struct.unpack("=4i", read_exactly(frd, 16))
+            size = CELLS[kind][0]
+            yield number, kind, material, struct.unpack(f"={size}i", read_exactly(frd, 4 * size))
+
+
+class Field:
+    def __init__(self, components, tensor, size):
+        self.components = components
+        self.tensor = tensor
+        self.values = array.array("f", [math.nan]) * (size * len(components))
+        self.known = bytearray(size)
+
+
+def read_field(frd, header, mesh, fields):
+    """Read one result, such as the displacements, at one time."""
+    name = frd.readline()[5:13].decode().strip()
+    components, tensor = [], False
+    count = int(header[24:36])
+    while True:
+        position = frd.tell()
+        line = frd.readline()
+        if line[:3] != b" -5":
+            break
+        # A last number 1 means that the component is not in the file, such as "ALL".
+        if line[33:38].strip() != b"1":
+            components.append(line[5:13].decode().strip())
+            tensor = line[18:23].strip() == b"4"
+    frd.seek(position)
+
+    size = len(components)
+    text = "=3x10s"
+    for first in range(0, size, 6):
+        text += ("13x" if first else "") + "12s" * min(6, size - first) + "x"
+    records = read_records(frd, header, text, f"=i{size}f", count)
+
+    name = NAMES.get(name, name)
+    field = fields.get(name)
+    if field is None or field.components != components:
+        field = Field(components, tensor and size == 6, len(mesh.nodes))
+    values, known, index = field.values, field.known, mesh.index
+    for node, *numbers in records:
+        place = index.get(int(node))
+        if place is not None:
+            known[place] = 1
+            values[place * size:(place + 1) * size] = array.array("f", map(float, numbers))
+    # Not before the block is complete.
+    fields[name] = field
+
+
+def principal_values(xx, yy, zz, xy, yz, zx):
+    """The principal values of a symmetric tensor, largest first."""
+    mean = (xx + yy + zz) / 3
+    a, b, c = xx - mean, yy - mean, zz - mean
+    radius = math.sqrt((a * a + b * b + c * c + 2 * (xy * xy + yz * yz + zx * zx)) / 6)
+    if not radius > 0:  # also when there is no value
+        return mean, mean, mean
+    half = (a * (b * c - yz * yz) - xy * (xy * c - yz * zx) + zx * (xy * yz - b * zx)) / (2 * radius ** 3)
+    angle = math.acos(max(-1.0, min(1.0, half))) / 3
+    largest = mean + 2 * radius * math.cos(angle)
+    smallest = mean + 2 * radius * math.cos(angle + 2 * math.pi / 3)
+    return largest, 3 * mean - largest - smallest, smallest
+
+
+def add_principals(fields):
+    for name in PRINCIPALS & set(fields):
+        tensor = fields[name]
+        if not tensor.tensor:
+            continue
+        size = len(tensor.known)
+        principal = fields[name + "_principal"] = Field(["Max", "Mid", "Min"], False, size)
+        values = tensor.values
+        for place in range(size):
+            principal.values[3 * place:3 * place + 3] = array.array(
+                "f", principal_values(*values[6 * place:6 * place + 6]))
+        if name == "S":
+            mises = fields["S_Mises"] = Field([""], False, size)
+            for place in range(size):
+                p, q, r = principal.values[3 * place:3 * place + 3]
+                mises.values[place] = math.sqrt(((p - q) ** 2 + (q - r) ** 2 + (r - p) ** 2) / 2)
+
+
+def write_vtu(path, mesh, fields):
+    """Write one increment as an unstructured grid, with the numbers in binary at the end."""
+    kinds = {"d": "Float64", "f": "Float32", "i": "Int32", "B": "UInt8"}
+    data, xml, offset = [], [], 0
+
+    def add(values, name, components=("",)):
+        nonlocal offset
+        names = "".join(f" ComponentName{i}={quoteattr(component)}"
+                        for i, component in enumerate(components) if component)
+        xml.append(f'<DataArray type="{kinds[values.typecode]}" Name={quoteattr(name)} '
+                   f'NumberOfComponents="{len(components)}"{names} format="appended" offset="{offset}"/>')
+        data.append(values)
+        offset += 8 + len(values) * values.itemsize
+
+    xml.append("<PointData>")
+    for name, field in fields.items():
+        add(field.values, name, field.components)
+    add(mesh.nodes, "Node")
+    xml.append("</PointData>\n<CellData>")
+    add(mesh.elements, "Element")
+    add(mesh.materials, "Material")
+    xml.append("</CellData>\n<Points>")
+    add(mesh.points, "Points", ("", "", ""))
+    xml.append("</Points>\n<Cells>")
+    add(mesh.connectivity, "connectivity")
+    add(mesh.offsets, "offsets")
+    add(mesh.types, "types")
+    xml.append("</Cells>")
+
+    order = "LittleEndian" if sys.byteorder == "little" else "BigEndian"
+    with open(path, "wb") as vtu:
+        vtu.write((f'<?xml version="1.0"?>\n<VTKFile type="UnstructuredGrid" version="1.0" '
+                   f'byte_order="{order}" header_type="UInt64">\n<UnstructuredGrid>\n'
+                   f'<Piece NumberOfPoints="{len(mesh.nodes)}" NumberOfCells="{len(mesh.types)}">\n'
+                   + "\n".join(xml) + '\n</Piece>\n</UnstructuredGrid>\n'
+                   '<AppendedData encoding="raw">\n_').encode())
+        for values in data:
+            vtu.write(struct.pack("=Q", len(values) * values.itemsize))
+            values.tofile(vtu)
+        vtu.write(b"\n</AppendedData>\n</VTKFile>\n")
+
+
+def convert(path):
+    """Convert the results and return the number of increments."""
+    job = re.sub(r"\.frd$", "", path)
+    folder = job + "_paraview"
+    times = []
+    mesh, fields, current = None, {}, None
+
+    def finish():
+        """Write the increment that has been read."""
+        if fields:
+            add_principals(fields)
+            os.makedirs(folder, exist_ok=True)
+            times.append(current[1])
+            write_vtu(os.path.join(folder, f"{len(times):04d}.vtu"), mesh, fields)
+            fields.clear()
+
+    with open(path, "rb") as frd:
+        try:
+            for header in iter(frd.readline, b""):
+                header = header.rstrip()
+                block = header[:6]
+                if block == b"    2C":
+                    finish()
+                    mesh = Mesh(frd, header)
+                elif block == b"    3C":
+                    mesh.read_elements(frd, header)
+                elif block == b"  100C":
+                    # The number of the increment, and its time, frequency or load factor.
+                    this = header[58:63], float(header[12:24])
+                    if this != current:
+                        finish()
+                        current = this
+                    read_field(frd, header, mesh, fields)
+        except Truncated:
+            pass
+        finish()
+    if not times:
+        return 0
+
+    # ParaView shows increments with the same time as one, so number them if times repeat.
+    if any(later <= earlier for earlier, later in zip(times, times[1:])):
+        times = range(1, len(times) + 1)
+    name = os.path.basename(folder)
+    with open(job + ".pvd", "w", encoding="utf-8") as pvd:
+        pvd.write('<?xml version="1.0"?>\n<VTKFile type="Collection" version="1.0">\n<Collection>\n')
+        for number, time in enumerate(times, 1):
+            pvd.write(f'<DataSet timestep="{time}" file={quoteattr(f"{name}/{number:04d}.vtu")}/>\n')
+        pvd.write("</Collection>\n</VTKFile>\n")
+    return len(times)
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+        sys.exit(__doc__.strip())
+    path = sys.argv[1]
+    try:
+        number = convert(path)
+    except OSError as error:
+        sys.exit(f"{error.filename}: {error.strerror}")
+    except (ValueError, KeyError, IndexError, AttributeError, struct.error) as error:
+        sys.exit(f"{path} cannot be read: {type(error).__name__}: {error}")
+    if not number:
+        sys.exit(f"{path} has no results")
+    print(f"{os.path.basename(re.sub('[.]frd$', '', path))}.pvd ({number} increment{'s' if number > 1 else ''})")
+
+
+if __name__ == "__main__":
+    main()

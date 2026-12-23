@@ -14,7 +14,8 @@ On any machine with Python 3.6 or newer, so also outside the container:
     ccx-job email PATH/JOB...      email the results in the logs of several jobs
 
 The job folder is the current directory. Email is enabled when SMTP_CONFIG
-points to a settings file (see smtp.env.example).
+points to a settings file (see smtp.env.example). CCX_PARAVIEW=yes also converts
+the results for ParaView.
 """
 
 import collections
@@ -217,7 +218,7 @@ def read_log(job):
     """Return what JOB.ccx.log says about the job."""
     tail = collections.deque(maxlen=30)
     log = {"status": "FAILED (did not start)", "started": None, "threads": None,
-           "elapsed": None, "peak": None, "warnings": 0, "errors": [], "tail": tail}
+           "elapsed": None, "peak": None, "paraview": None, "warnings": 0, "errors": [], "tail": tail}
     follow = 0
     try:
         with open(job + ".ccx.log", encoding="utf-8", errors="replace") as lines:
@@ -228,6 +229,7 @@ def read_log(job):
                     begin = re.search(r" started (\S+ \S+ \S+) with (\d+) thread", text)
                     end = re.search(r" (finished|STOPPED|FAILED \(.+\)) after (.+)", text)
                     memory = re.match(r"peak memory (.+)", text)
+                    paraview = re.match(r"ParaView: (.+)", text)
                     if begin:
                         log["started"], log["threads"] = begin.groups()
                         log["status"] = "FAILED (interrupted)"
@@ -235,6 +237,8 @@ def read_log(job):
                         log["status"], log["elapsed"] = end.groups()
                     elif memory:
                         log["peak"] = memory.group(1)
+                    elif paraview:
+                        log["paraview"] = paraview.group(1)
                 if not line.strip():
                     continue
                 tail.append(line)
@@ -275,6 +279,7 @@ def summary(job):
         ("Elapsed", log["elapsed"]),
         ("Threads", log["threads"]),
         ("Peak memory", log["peak"]),
+        ("ParaView", log["paraview"]),
         ("Warnings", log["warnings"]),
     ])
     if log["errors"]:
@@ -293,7 +298,10 @@ def summary_of_all(paths):
     logs = [(os.path.relpath(path, folder), read_log(path)) for path in paths]
     finished = sum(log["status"] == "finished" for _, log in logs)
     result = f"{finished} of {len(logs)} jobs finished"
-    body = list_facts([("Result", result), *list_places(folder)])
+    converted = [log["paraview"] for _, log in logs if log["paraview"]]
+    paraview = f"{sum('.pvd' in text for text in converted)} of {len(logs)} jobs converted"
+    body = list_facts([("Result", result), *list_places(folder),
+                       ("ParaView", paraview if converted else None)])
 
     rows = [("Job", "Result", "Elapsed", "Peak memory", "Warnings")]
     rows += [(name, log["status"], log["elapsed"] or "-", log["peak"] or "-", str(log["warnings"]))
@@ -306,6 +314,19 @@ def summary_of_all(paths):
         if log["status"] != "finished" and log["started"]:
             body += ["", f"{name} {log['status']}:", *(log["errors"] or list(log["tail"])[-10:])]
     return f"[ccx] {os.path.basename(folder)}: {result}", "\n".join(body) + "\n"
+
+
+def convert_for_paraview(job):
+    """Convert the results, and return the message for the log."""
+    if not os.path.exists(job + ".frd"):
+        return "not converted, there are no results"
+    process = subprocess.run(["frd2paraview", job + ".frd"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             encoding="utf-8", errors="replace")
+    if process.returncode == 0:
+        return "open " + process.stdout.strip()
+    reason = (process.stderr.strip().split("\n")[-1] or f"exit code {process.returncode}")
+    return f"not converted, {reason}"
 
 
 def run(job):
@@ -372,6 +393,10 @@ def run(job):
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024
     report(f"peak memory {size(peak)}")
     report(f"{job} {status} after {elapsed}")
+
+    # Also when the job failed: the increments up to then show what went wrong.
+    if os.environ.get("CCX_PARAVIEW") == "yes" and not stopped:
+        report(f"ParaView: {convert_for_paraview(job)}")
 
     if config:
         # After "docker stop" there is little time left, so try only once.
