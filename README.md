@@ -117,7 +117,7 @@ Give the job name without `.inp`. `OMP_NUM_THREADS` sets the number of CPU threa
   it, choose another solver in each step of the deck, such as `*STATIC, SOLVER=SPOOLES`:
   - `SPOOLES` is the classic CalculiX solver. It gives the same results but is slower,
     because it uses one thread for the equations.
-  - `ITERATIVE SCALING` needs less memory and gives nearly the same results. It can crash
+  - `ITERATIVE SCALING` needs much less memory and gives nearly the same results. It can crash
     on contact with friction. Frequency and buckling steps use MUMPS anyway.
   - Do not use `ITERATIVE CHOLESKY`: it stops early. On a solid block with a point load,
     its displacements were 2 to 4 % off.

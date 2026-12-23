@@ -19,8 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN git clone --depth 1 --branch "$CCX_REF" \
         https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver.git /src
 
-# MUMPS is the default. SPOOLES is there as an alternative; it is slower, because its
-# multithreaded version can give other results from run to run.
+# MUMPS is the default and SPOOLES an alternative. SPOOLES uses one thread: with more,
+# its results can change from run to run.
 RUN cmake -S /src -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCCX_USE_MUMPS=ON \
