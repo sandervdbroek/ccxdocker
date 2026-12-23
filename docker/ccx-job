@@ -11,6 +11,7 @@ On any machine with Python 3.6 or newer, so also outside the container:
     ccx-job check-email            validate the email settings
     ccx-job test-email             send a test message
     ccx-job watch JOB COMMAND...   run COMMAND, then email the result in JOB.ccx.log
+    ccx-job email PATH/JOB...      email the results in the logs of several jobs
 
 The job folder is the current directory. Email is enabled when SMTP_CONFIG
 points to a settings file (see smtp.env.example).
@@ -20,6 +21,7 @@ import collections
 import datetime
 import email.message
 import email.utils
+import html
 import os
 import re
 import resource
@@ -29,6 +31,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.parse
 
 # Wait this long before each delivery attempt, so that a short network outage
 # at the end of a long run does not lose the message.
@@ -98,6 +101,15 @@ def read_config(path):
     return config
 
 
+def with_link(body, folder):
+    """Return the text as HTML in which the Windows folder can be clicked."""
+    path = urllib.parse.quote(folder.replace("\\", "/"), safe="/:")
+    link = "file:" + ("" if path.startswith("//") else "///") + path
+    folder = html.escape(folder)
+    text = html.escape(body).replace(folder, f'<a href="{link}">{folder}</a>', 1)
+    return f"<pre>{text}</pre>\n"
+
+
 def send_once(config, subject, body):
     message = email.message.EmailMessage()
     message["Subject"] = subject
@@ -107,6 +119,9 @@ def send_once(config, subject, body):
     sender = email.utils.parseaddr(config["from"])[1]
     message["Message-ID"] = email.utils.make_msgid(domain=sender.rpartition("@")[2] or None)
     message.set_content(body)
+    folder = os.environ.get("WINDOWS_FOLDER")
+    if folder:
+        message.add_alternative(with_link(body, folder), subtype="html")
 
     context = ssl.create_default_context()
     if config["security"] == "ssl":
@@ -198,15 +213,15 @@ def result_files(job, since):
     return [f"  {name}  ({size(length)})" for length, name in sorted(found, reverse=True)]
 
 
-def summary(job):
-    """Return the subject and text of the email, taken from JOB.ccx.log."""
+def read_log(job):
+    """Return what JOB.ccx.log says about the job."""
     tail = collections.deque(maxlen=30)
-    errors, warnings, follow = [], 0, 0
-    started = threads = elapsed = peak = None
-    status = "FAILED (did not start)"
+    log = {"status": "FAILED (did not start)", "started": None, "threads": None,
+           "elapsed": None, "peak": None, "warnings": 0, "errors": [], "tail": tail}
+    follow = 0
     try:
-        with open(job + ".ccx.log", encoding="utf-8", errors="replace") as log:
-            for line in log:
+        with open(job + ".ccx.log", encoding="utf-8", errors="replace") as lines:
+            for line in lines:
                 # Our own line can follow unfinished output of a crashed ccx.
                 line, own, text = line.rstrip().partition("ccx-job: ")
                 if own:
@@ -214,45 +229,83 @@ def summary(job):
                     end = re.search(r" (finished|STOPPED|FAILED \(.+\)) after (.+)", text)
                     memory = re.match(r"peak memory (.+)", text)
                     if begin:
-                        started, threads = begin.groups()
-                        status = "FAILED (interrupted)"
+                        log["started"], log["threads"] = begin.groups()
+                        log["status"] = "FAILED (interrupted)"
                     elif end:
-                        status, elapsed = end.groups()
+                        log["status"], log["elapsed"] = end.groups()
                     elif memory:
-                        peak = memory.group(1)
+                        log["peak"] = memory.group(1)
                 if not line.strip():
                     continue
                 tail.append(line)
                 if "*ERROR" in line:
                     follow = 3
                 if "*WARNING" in line:
-                    warnings += 1
-                if follow and len(errors) < 30:
-                    errors.append(line)
+                    log["warnings"] += 1
+                if follow and len(log["errors"]) < 30:
+                    log["errors"].append(line)
                     follow -= 1
     except FileNotFoundError:
         pass
+    return log
 
-    facts = [
-        ("Job", job),
-        ("Result", status),
-        ("Folder", os.environ.get("HOST_DIR", os.getcwd())),
+
+def list_facts(facts):
+    return [f"{name + ':':<13} {value}" for name, value in facts if value is not None]
+
+
+def list_places(folder):
+    """Where the results are, as facts for the email."""
+    windows_folder = os.environ.get("WINDOWS_FOLDER")
+    return [
+        ("Folder", windows_folder or folder),
+        ("On server", folder if windows_folder else None),
         ("Machine", os.environ.get("HOST_NAME", os.uname().nodename)),
-        ("Started", started),
-        ("Elapsed", elapsed),
-        ("Threads", threads),
-        ("Peak memory", peak),
-        ("Warnings", warnings),
     ]
-    body = [f"{name + ':':<13} {value}" for name, value in facts if value is not None]
-    if errors:
-        body += ["", "Errors:", *errors]
-    if started:
-        since = datetime.datetime.strptime(started, "%Y-%m-%d %H:%M:%S %z").timestamp()
+
+
+def summary(job):
+    """Return the subject and text of the email about one job."""
+    log = read_log(job)
+    body = list_facts([
+        ("Job", job),
+        ("Result", log["status"]),
+        *list_places(os.environ.get("HOST_DIR", os.getcwd())),
+        ("Started", log["started"]),
+        ("Elapsed", log["elapsed"]),
+        ("Threads", log["threads"]),
+        ("Peak memory", log["peak"]),
+        ("Warnings", log["warnings"]),
+    ])
+    if log["errors"]:
+        body += ["", "Errors:", *log["errors"]]
+    if log["started"]:
+        since = datetime.datetime.strptime(log["started"], "%Y-%m-%d %H:%M:%S %z").timestamp()
         body += ["", "Output files:", *(result_files(job, since) or ["  none"])]
-        body += ["", f"Last lines of {job}.ccx.log:", *tail]
-    subject = f"[ccx] {job} {status}" + (f", {elapsed}" if elapsed else "")
+        body += ["", f"Last lines of {job}.ccx.log:", *log["tail"]]
+    subject = f"[ccx] {job} {log['status']}" + (f", {log['elapsed']}" if log["elapsed"] else "")
     return subject, "\n".join(body) + "\n"
+
+
+def summary_of_all(paths):
+    """Return the subject and text of the email about several jobs."""
+    folder = os.path.commonpath([os.path.dirname(path) for path in paths])
+    logs = [(os.path.relpath(path, folder), read_log(path)) for path in paths]
+    finished = sum(log["status"] == "finished" for _, log in logs)
+    result = f"{finished} of {len(logs)} jobs finished"
+    body = list_facts([("Result", result), *list_places(folder)])
+
+    rows = [("Job", "Result", "Elapsed", "Peak memory", "Warnings")]
+    rows += [(name, log["status"], log["elapsed"] or "-", log["peak"] or "-", str(log["warnings"]))
+             for name, log in logs]
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    body.append("")
+    body += ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+             for row in rows]
+    for name, log in logs:
+        if log["status"] != "finished" and log["started"]:
+            body += ["", f"{name} {log['status']}:", *(log["errors"] or list(log["tail"])[-10:])]
+    return f"[ccx] {os.path.basename(folder)}: {result}", "\n".join(body) + "\n"
 
 
 def run(job):
@@ -340,14 +393,23 @@ def watch(job, command):
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
-    subject, body = summary(job)
-    with open(job + ".ccx.log", "a", encoding="utf-8") as log:
-        def report(text):
-            for stream in (sys.stdout, log):
-                stream.write(f"ccx-job: {text}\n")
-                stream.flush()
-        send(config, subject, body, RETRY_DELAYS, report)
+    send_from_host(config, *summary(job), [job])
     return code if code >= 0 else 128 - code
+
+
+def send_from_host(config, subject, body, jobs):
+    """Send the email and add the outcome to the log of each job that has one."""
+    logs = [job + ".ccx.log" for job in jobs]
+    if len(logs) > 1:
+        logs = [log for log in logs if os.path.exists(log)]
+
+    def report(text):
+        print(f"ccx-job: {text}", flush=True)
+        for path in logs:
+            with open(path, "a", encoding="utf-8") as log:
+                log.write(f"ccx-job: {text}\n")
+
+    send(config, subject, body, RETRY_DELAYS, report)
 
 
 def main():
@@ -361,6 +423,12 @@ def main():
             return run(arguments[1])
         if len(arguments) > 2 and arguments[0] == "watch":
             return watch(arguments[1], arguments[2:])
+        if len(arguments) > 1 and arguments[0] == "email":
+            config = load_config()
+            if not config:
+                raise ConfigError("no SMTP settings file was given")
+            send_from_host(config, *summary_of_all(arguments[1:]), arguments[1:])
+            return 0
         if arguments in (["check-email"], ["test-email"]):
             config = load_config()
             if not config:
