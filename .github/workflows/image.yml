@@ -66,6 +66,8 @@ jobs:
           docker run --rm ccx-build git -C /src archive --format=tar.gz --prefix=calculix/ HEAD \
             > dist/calculix-source.tar.gz
           ls -lh dist
+          # DORX tells its users that the download is about 70 MB.
+          test "$(stat -c %s dist/ccx-mumps-amd64.tar.gz)" -lt 90000000
 
       - name: Run the saved images
         run: |
