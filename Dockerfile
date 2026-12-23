@@ -20,12 +20,14 @@ RUN git clone --depth 1 --branch "$CCX_REF" \
         https://github.com/carlomontec/CalculiX-CrunchiX-MultiSolver.git /src
 
 # MUMPS is the default and SPOOLES an alternative. SPOOLES uses one thread: with more,
-# its results can change from run to run.
+# its results can change from run to run. It is linked statically, because Ubuntu's shared
+# library needs OpenMPI, which on x86_64 brings 300 MB of GPU libraries.
 RUN cmake -S /src -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCCX_USE_MUMPS=ON \
         -DCCX_USE_SPOOLES=ON \
         -DCCX_SPOOLES_MT=OFF \
+        -DSPOOLES_LIB="$(gcc -print-file-name=libspooles.a)" \
         -DCCX_USE_PARDISO=OFF \
         -DCCX_BLAS=OPENBLAS \
         -DCCX_NATIVE="$CCX_NATIVE" \
@@ -55,7 +57,7 @@ LABEL org.opencontainers.image.title="ccx-mumps" \
       org.opencontainers.image.licenses="GPL-2.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libmumps-seq-5.6t64 libspooles2.2t64 libopenblas0-pthread liblapack3 libarpack2t64 \
+        libmumps-seq-5.6t64 libopenblas0-pthread liblapack3 libarpack2t64 \
         libgfortran5 libgomp1 \
         python3-minimal libpython3-stdlib ca-certificates tini \
     && rm -rf /var/lib/apt/lists/*
