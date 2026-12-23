@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Make a web page that shows CalculiX results in 3D, with ccxview.
+
+usage: frd2html CCXVIEW.html JOB.frd
+
+CCXVIEW.html is the web version of ccxview, one file, from
+https://github.com/BasemRajjoub/ccxview/releases
+
+Writes JOB.html: ccxview and the results in one file, which any browser opens, also from
+disk. JOB.inp, JOB.dat, JOB.sta and JOB.cvg go along if they exist, because ccxview also
+shows what is in them, such as the loads. Needs nothing but Python 3.6 or newer.
+"""
+
+import base64
+import json
+import os
+import re
+import sys
+import zlib
+
+# Browsers cannot open much larger pages.
+LARGEST_RESULTS = 1 << 30
+LARGEST_OTHER = 100 << 20
+
+# ccxview is unchanged, so its licence asks to pass on these lines.
+NOTICE = b"""
+<!-- This page contains ccxview, https://github.com/BasemRajjoub/ccxview
+Required Notice: Copyright 2026 Basem Rajjoub (https://basemrajjoub.com/)
+Required Notice: ccxview is developed by Basem Rajjoub. Companies above the small business limits need a commercial licence: https://ccxview.basemrajjoub.com/pricing/
+Licence: https://github.com/BasemRajjoub/ccxview/blob/main/LICENSE -->
+"""
+
+# Unpack the files into the memory of ccxview before it starts, then let it open the first.
+START = """
+<script>
+Module.arguments = [ccxFiles[0].name];
+Module.preRun = [function() {
+  addRunDependency('results');
+  (async function() {
+    for (const file of ccxFiles) {
+      const parts = [...document.querySelectorAll('script[data-file="' + ccxFiles.indexOf(file) + '"]')];
+      const packed = new ReadableStream({
+        async pull(controller) {
+          const part = parts.shift();
+          if (!part) return controller.close();
+          const bytes = await fetch('data:;base64,' + part.textContent);
+          part.remove();
+          controller.enqueue(new Uint8Array(await bytes.arrayBuffer()));
+        }
+      });
+      const reader = packed.pipeThrough(new DecompressionStream('deflate')).getReader();
+      const data = new Uint8Array(file.size);
+      for (let at = 0, next; !(next = await reader.read()).done; at += next.value.length)
+        data.set(next.value, at);
+      FS.mkdirTree(file.name.replace(/[/][^/]*$/, '') || '/');
+      FS.writeFile(file.name, data, {canOwn: true});
+    }
+    removeRunDependency('results');
+  })().catch(function(error) {
+    document.getElementById('status').textContent = 'The results cannot be shown: ' + error;
+  });
+}];
+</script>
+"""
+
+
+class NotPossible(Exception):
+    pass
+
+
+def split_viewer(path):
+    """Return the parts of ccxview before and after the place for the results."""
+    with open(path, "rb") as handle:
+        page = handle.read()
+    # Its page has a small script with the settings, then the large one with the program.
+    settings = re.search(rb"<script[^>]*>\s*var Module\s*=\s*\{.*?</script>", page, re.S)
+    if not settings or b"ccxview" not in page:
+        raise NotPossible(f"{os.path.basename(path)} is not the web version of ccxview")
+    return page[:settings.end()], page[settings.end():]
+
+
+def included_files(path, folder, found):
+    """Add the files that a deck includes to found, if they are in its folder or below it."""
+    with open(path, encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            match = re.match(r'\s*\*INCLUDE\s*,\s*INPUT\s*=\s*"?([^"\r\n]+)', line, re.I)
+            if not match:
+                continue
+            name = os.path.normpath(match.group(1).strip())
+            include = os.path.join(folder, name)
+            if not os.path.isabs(name) and not name.startswith("..") and include not in found \
+                    and os.path.isfile(include):
+                found.append(include)
+                included_files(include, folder, found)
+
+
+def make_page(viewer, results):
+    job = re.sub(r"\.frd$", "", results)
+    folder = os.path.dirname(job)
+    size = os.path.getsize(results)
+    if size > LARGEST_RESULTS:
+        raise NotPossible(f"the results are too large for a browser ({size / (1 << 30):.1f} GB)")
+    before, after = split_viewer(viewer)
+
+    others = [job + extension for extension in (".inp", ".dat", ".sta", ".cvg")]
+    others = [path for path in others if os.path.isfile(path)]
+    if job + ".inp" in others:
+        included_files(job + ".inp", folder, others)
+    paths = [results] + [path for path in others if os.path.getsize(path) <= LARGEST_OTHER]
+
+    page = job + ".html"
+    with open(page + ".part", "wb") as html:
+        html.write(before + NOTICE)
+        files = []
+        for number, path in enumerate(paths):
+            name = "/" + os.path.relpath(path, folder or ".").replace(os.sep, "/")
+            length = 0
+            packer = zlib.compressobj(6)
+            with open(path, "rb") as handle:
+                rest = b""
+                while True:
+                    data = handle.read(1 << 24)
+                    length += len(data)
+                    rest += packer.compress(data) if data else packer.flush()
+                    # A multiple of 3 bytes, so that each part is complete base64.
+                    whole = len(rest) if not data else len(rest) - len(rest) % 3
+                    if whole:
+                        html.write(f'<script type="text/plain" data-file="{number}">'.encode())
+                        html.write(base64.b64encode(rest[:whole]) + b"</script>\n")
+                    rest = rest[whole:]
+                    if not data:
+                        break
+            files.append({"name": name, "size": length})
+        html.write(b"<script>const ccxFiles = "
+                   + json.dumps(files).replace("<", "\\u003c").encode() + b";</script>")
+        html.write(START.encode() + after)
+    os.replace(page + ".part", page)
+    return page
+
+
+def main():
+    if len(sys.argv) != 3 or not sys.argv[2].endswith(".frd"):
+        sys.exit(__doc__.strip())
+    try:
+        page = make_page(*sys.argv[1:])
+    except NotPossible as error:
+        sys.exit(str(error))
+    except OSError as error:
+        sys.exit(f"{error.filename}: {error.strerror}")
+    print(f"{os.path.basename(page)} ({os.path.getsize(page) / (1 << 20):.1f} MB)")
+
+
+if __name__ == "__main__":
+    main()
