@@ -42,12 +42,18 @@ and the full solver output (`bracket.ccx.log`) are written next to the deck.
 | Limit memory | `./ccx-submit -m 12g job.inp` |
 | Run several decks, one after another | `./ccx-submit -n 6 a.inp b.inp c.inp` |
 | Run up to 3 decks at the same time | `./ccx-submit -n 2 -j 3 a.inp b.inp c.inp` |
+| Also convert the results for ParaView | `./ccx-submit -p job.inp` |
 | Send to someone else | `./ccx-submit -t colleague@example.com job.inp` |
 | All options | `./ccx-submit --help` |
 
 Several decks give one email when all have ended (on a Mac, one per deck). Decks that
 write restart files with `*RESTART, WRITE, OVERLAY` can only run at the same time if
 each has its own folder, because CalculiX uses the same file name for all of them.
+
+With `-p`, open `job.pvd` in [ParaView](https://www.paraview.org) and keep the folder
+`job_paraview` next to it. Results have the names you know from Abaqus, such as `U`, `S` and
+`PEEQ`, and the von Mises and principal stresses are added. You can also convert older results:
+`python3 docker/frd2paraview job.frd` needs only Python 3.6 or newer.
 
 ## 3. Set up email
 
