@@ -11,12 +11,13 @@ Usage: ccx-submit [options] JOB[.inp]...
        ccx-submit --unload
 
 Runs JOB in the background. Results and JOB.ccx.log are written next to the deck.
-Several jobs run one after another, with one email when all have ended.
+Several jobs run one after another. You get an email when each of them ends.
 
   -n, --threads N      CPU threads per job (default: all CPUs Docker has)
   -m, --memory SIZE    memory limit per job, for example 12g (default: no limit)
   -j, --parallel N     run up to N jobs at the same time (default: 1)
   -t, --to ADDRESS     send the email here instead of MAIL_TO
+      --one-email      several jobs: send one email when all have ended
       --no-email       do not send an email
   -w, --wait           stay attached and show the output; Ctrl-C stops the job
   -e, --env VAR=VALUE  set an environment variable for ccx
@@ -29,7 +30,8 @@ Several jobs run one after another, with one email when all have ended.
                        FILE is the web version of ccxview, ccxview.html
   -p, --paraview       also convert the results for ParaView: open JOB.pvd
       --windows-folder PATH
-                       the deck's folder as Windows sees it, linked in the email
+                       the deck's folder as Windows sees it, linked in the email;
+                       for several decks, the folder that they are all in or below
       --convert        convert an Abaqus deck to JOB_ccx.inp and exit
                        (exit code 3: converted, but read the warnings)
       --approximate    with --convert: replace what CalculiX does not have by the
@@ -45,7 +47,7 @@ die() { warn "$@"; exit 2; }
 image=${CCX_IMAGE:-ccx-mumps}
 config=${CCX_SMTP_CONFIG:-$HOME/.config/ccx-submit/smtp.env}
 threads='' memory='' to='' image_file='' windows_folder='' viewer='' parallel=1
-email=yes wait=no test_email=no convert=no unload=no paraview=no
+email=yes one_email=no wait=no test_email=no convert=no unload=no paraview=no
 abq2ccx=(abq2ccx --brief --strict)
 user_env=() decks=()
 
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
     --convert)    convert=yes; shift ;;
     --approximate) abq2ccx+=(--approximate); shift ;;
     --no-email)   email=no; shift ;;
+    --one-email)  one_email=yes; shift ;;
     -w|--wait)    wait=yes; shift ;;
     --test-email) test_email=yes; shift ;;
     -h|--help)    usage; exit 0 ;;
@@ -185,10 +188,7 @@ Copy smtp.env.example there and fill it in, or use --no-email."
   fi
 fi
 
-if [ -n "$windows_folder" ]; then
-  export WINDOWS_FOLDER=$windows_folder
-  common+=(--env WINDOWS_FOLDER)
-fi
+[ -z "$windows_folder" ] || common+=(--env WINDOWS_FOLDER)  # select_job sets it
 
 if [ "$test_email" = yes ]; then
   [ "$email" = yes ] || die "--test-email and --no-email do not go together"
@@ -217,14 +217,27 @@ for deck in "${decks[@]}"; do
   paths+=("$path")
 done
 
+# The folder that all decks are in or below.
+top=$(dirname "${paths[0]}")
+for path in "${paths[@]}"; do
+  while [ "$path" = "${path#"${top%/}"/}" ]; do top=$(dirname "$top"); done
+done
+
 # Set the variables that belong to one job.
 select_job() {
+  local below
   folder=$(dirname "$1")
   job=$(basename "$1")
   # The name is fixed per deck, so Docker refuses to run the same deck twice at once.
   name=ccx-$(printf %s "$job" | tr -c 'A-Za-z0-9_.-' _)-$(printf %s "$1" | cksum | cut -d' ' -f1)
   job_options=(--mount "type=bind,\"source=$folder\",target=/work" --workdir /work
                --env "HOST_DIR=$folder")
+  below=${folder#"${top%/}"}
+  if [ -n "$windows_folder" ] && [ -n "$below" ]; then
+    export WINDOWS_FOLDER="${windows_folder%\\}$(printf %s "$below" | tr / '\\')"
+  else
+    export WINDOWS_FOLDER=$windows_folder
+  fi
 }
 
 if [ $convert = yes ]; then
@@ -317,11 +330,28 @@ warn_logout() {
     warn "warning: this job stops when you log out, because Docker is rootless here.
 To keep jobs running, do this once: loginctl enable-linger"
   fi
+  if { [ -n "$host_job" ] || [ ${#ready[@]} -gt 1 ]; } &&
+     [ "$(loginctl show-session --property=KillUserProcesses --value 2>/dev/null)" = yes ]; then
+    warn "warning: this machine ends your programs when you log out.
+After that, no other jobs are started and no emails are sent."
+  fi
+}
+
+pause() { sleep 1 || true; }  # Ctrl-C interrupts it, which must not end the script
+
+# Wait until the selected job has ended. Ctrl-C ends "docker wait" too, so look again.
+wait_for_job() {
+  docker wait "$name" >/dev/null 2>&1 || true
+  while [ -n "$(docker ps --quiet --filter "name=^/$name\$")" ]; do pause; done
+}
+
+# Send the email about the selected job when it has ended.
+email_when_ended() {
+  wait_for_job
+  cd "$folder" && exec python3 "$host_job" watch "$job" true
 }
 
 # ------------------------------------------------------------------ several jobs
-
-pause() { sleep 1 || true; }  # Ctrl-C interrupts it, which must not end the script
 
 # Start the jobs in turn, at most $parallel at a time, and wait for them.
 run_queue() {
@@ -329,7 +359,8 @@ run_queue() {
   trap '' HUP
   trap 'stop=yes' INT TERM
   for path in "${ready[@]}"; do
-    while [ $stop = no ] && [ "$(jobs -r | wc -l)" -ge "$parallel" ]; do pause; done
+    # Sending an email can take minutes. The next job does not wait for that.
+    while [ $stop = no ] && [ "$(jobs -r | grep -c wait_for_job)" -ge "$parallel" ]; do pause; done
     [ $stop = no ] || break
     select_job "$path"
     # Another job may have removed the image since the previous start.
@@ -337,17 +368,21 @@ run_queue() {
     if load_image && start_job; then
       unlock
       echo "Started $job"
-      docker wait "$name" >/dev/null 2>&1 &
+      wait_for_job &
     else
       unlock
     fi
+    # Also if it did not start: the email says so.
+    if [ -n "$host_job" ] && [ $one_email = no ]; then email_when_ended & fi
   done
   while [ "$(jobs -r | wc -l)" -gt 0 ]; do
     [ $stop = no ] ||
       docker ps --quiet --filter "label=ccx-queue=$$" | xargs docker stop >/dev/null 2>&1 || true
     pause
   done
-  [ -z "$host_job" ] || python3 "$host_job" email "${ready[@]}" || true
+  if [ -n "$host_job" ] && [ $one_email = yes ]; then
+    HOST_DIR=$top WINDOWS_FOLDER=$windows_folder python3 "$host_job" email "${ready[@]}" || true
+  fi
   if [ $unload = yes ]; then
     sleep 5  # Docker removes a container shortly after the job has ended
     unload_image
@@ -356,6 +391,9 @@ run_queue() {
 
 if [ ${#ready[@]} -gt 1 ]; then
   unlock
+  if [ $email = yes ] && [ $one_email = yes ] && [ -z "$host_job" ]; then
+    warn "warning: --one-email needs Linux with Python 3.6 or newer; each job sends its own email"
+  fi
   options+=(--label "ccx-queue=$$")
   # The email is made from the logs, so there must not be old ones.
   for path in "${ready[@]}"; do rm -f "$path.ccx.log"; done
@@ -376,10 +414,6 @@ Started ${#ready[@]} jobs, at most $parallel at the same time
   list:    docker ps --filter label=ccx-submit
 EOF
   warn_logout
-  if [ "$(loginctl show-session --property=KillUserProcesses --value 2>/dev/null)" = yes ]; then
-    warn "warning: this machine ends your programs when you log out.
-Jobs that have not started by then will not run."
-  fi
   exit
 fi
 
@@ -407,9 +441,9 @@ unlock
 after_job() {
   trap '' HUP
   if [ -n "$host_job" ]; then
-    python3 "$host_job" watch "$job" docker wait "$name" || true
+    (email_when_ended) || true
   else
-    docker wait "$name" || true
+    wait_for_job
   fi
   if [ $unload = yes ]; then
     sleep 5  # Docker removes a container shortly after the job has ended

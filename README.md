@@ -45,9 +45,11 @@ and the full solver output (`bracket.ccx.log`) are written next to the deck.
 | Also make a page with the results in 3D | `./ccx-submit --viewer ccxview.html job.inp` |
 | Also convert the results for ParaView | `./ccx-submit -p job.inp` |
 | Send to someone else | `./ccx-submit -t colleague@example.com job.inp` |
+| Get one email when all decks have ended | `./ccx-submit --one-email a.inp b.inp c.inp` |
 | All options | `./ccx-submit --help` |
 
-Several decks give one email when all have ended (on a Mac, one per deck). Decks that
+Several decks each send an email when they end. With `--one-email` you get one email when
+all have ended. That needs Linux with Python: on a Mac, each deck sends its own. Decks that
 write restart files with `*RESTART, WRITE, OVERLAY` can only run at the same time if
 each has its own folder, because CalculiX uses the same file name for all of them.
 
